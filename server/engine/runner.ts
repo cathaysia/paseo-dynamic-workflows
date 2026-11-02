@@ -181,10 +181,14 @@ export class WorkflowRunner {
             let handle = agentHandles.get(agentName);
 
             if (!handle) {
+              const NO_SUBAGENT_PROMPT =
+                "\n\n[WORKFLOW CONSTRAINT] You are a workflow subagent. " +
+                "You MUST NOT create or invoke further subagents under any circumstances. " +
+                "Complete all tasks directly using only your own tools and capabilities.";
               handle = await paseo.agents.create({
                 config: {
                   provider: provider === "default" ? "codex/gpt-5.4" : provider,
-                  systemPrompt: config.system,
+                  systemPrompt: (config.system ?? "") + NO_SUBAGENT_PROMPT,
                 },
                 cwd: input.cwd,
                 parent: input.parentAgentId,

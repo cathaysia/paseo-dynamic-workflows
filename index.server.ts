@@ -53,6 +53,16 @@ export default function contribute(server: PluginServerContext) {
   }
 
   server.before("agent.create", async ({ request }) => {
+    const isWorkflowAgent = request.config.systemPrompt?.includes("[WORKFLOW CONSTRAINT]");
+
+    // Layer 2 (code-level guard): For workflow subagents (identified by the injected
+    // constraint marker in their systemPrompt), reinforce the no-subagent rule so it
+    // survives any downstream systemPrompt mutation by other before-hooks.
+    if (isWorkflowAgent) {
+      return request;
+    }
+
+    // For non-workflow agents: inject the dynamic-workflow skill capability.
     if (skillContent) {
       const injection = `\n\n[SYSTEM INJECTION: DYNAMIC WORKFLOW CAPABILITY]\n${skillContent}`;
       request.config.systemPrompt = (request.config.systemPrompt || "") + injection;
