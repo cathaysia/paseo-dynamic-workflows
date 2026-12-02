@@ -1,6 +1,6 @@
 import type { PluginTheme } from "@getpaseo/plugin";
-import { Icon } from "@getpaseo/plugin/client/ui";
-import { useEffect, useState } from "react";
+import { Icon, ScrollView } from "@getpaseo/plugin/client/ui";
+import { useEffect, useMemo, useState } from "react";
 import { Pressable, Text, View, type StyleProp, type ViewStyle } from "react-native";
 import type { WorkflowPhase, WorkflowWorkerItem } from "../shared/types";
 import {
@@ -15,6 +15,9 @@ import {
   withAlpha,
   type SemanticStatus,
 } from "./theme";
+
+export type StageViewMode = "lanes" | "list";
+export type DependencyHighlight = "selected" | "upstream" | "downstream" | "dimmed" | "none";
 
 export function formatElapsed(startedAt?: number, completedAt?: number): string {
   if (!startedAt) return "";
@@ -257,15 +260,123 @@ export function ActionButton({
   );
 }
 
+export function StageViewToggle({
+  theme,
+  mode,
+  onChange,
+}: {
+  theme: PluginTheme;
+  mode: StageViewMode;
+  onChange: (mode: StageViewMode) => void;
+}) {
+  const c = theme.colors;
+  const options: ReadonlyArray<{ id: StageViewMode; icon: string; label: string }> = [
+    { id: "lanes", icon: "Columns3", label: "Horizontal swimlanes" },
+    { id: "list", icon: "ListTree", label: "Vertical list" },
+  ];
+
+  return (
+    <View
+      style={{
+        flexDirection: "row",
+        alignItems: "center",
+        padding: 2,
+        borderRadius: 6,
+        backgroundColor: c.surface0,
+        borderWidth: 1,
+        borderColor: c.border,
+        gap: 2,
+      }}
+    >
+      {options.map((opt) => {
+        const active = mode === opt.id;
+        return (
+          <Pressable
+            key={opt.id}
+            accessibilityRole="button"
+            accessibilityLabel={opt.label}
+            onPress={() => onChange(opt.id)}
+            style={{
+              width: 24,
+              height: 22,
+              borderRadius: 4,
+              alignItems: "center",
+              justifyContent: "center",
+              backgroundColor: active ? c.surface2 : "transparent",
+            }}
+          >
+            <Icon
+              name={opt.icon}
+              size={12}
+              color={active ? c.foreground : c.foregroundMuted}
+            />
+          </Pressable>
+        );
+      })}
+    </View>
+  );
+}
+
+function workerKeys(worker: WorkflowWorkerItem): string[] {
+  const keys = [worker.name];
+  if (worker.id && worker.id !== worker.name) keys.push(worker.id);
+  return keys;
+}
+
+function computeDependencyRelation(
+  phases: readonly WorkflowPhase[],
+  selectedKey: string | null
+): {
+  selectedWorker: WorkflowWorkerItem | null;
+  upstreamKeys: Set<string>;
+  downstreamKeys: Set<string>;
+} {
+  const upstreamKeys = new Set<string>();
+  const downstreamKeys = new Set<string>();
+  if (!selectedKey) {
+    return { selectedWorker: null, upstreamKeys, downstreamKeys };
+  }
+
+  const allWorkers = phases.flatMap((p) => p.workers ?? []);
+  const selectedWorker =
+    allWorkers.find((w) => workerKeys(w).includes(selectedKey)) ?? null;
+  if (!selectedWorker) {
+    return { selectedWorker: null, upstreamKeys, downstreamKeys };
+  }
+
+  const selectedAliases = new Set(workerKeys(selectedWorker));
+  for (const dep of selectedWorker.dependsOn ?? []) {
+    upstreamKeys.add(dep);
+    const target = allWorkers.find((w) => workerKeys(w).includes(dep));
+    if (target) {
+      for (const k of workerKeys(target)) upstreamKeys.add(k);
+    }
+  }
+
+  for (const w of allWorkers) {
+    if ((w.dependsOn ?? []).some((dep) => selectedAliases.has(dep))) {
+      for (const k of workerKeys(w)) downstreamKeys.add(k);
+    }
+  }
+
+  return { selectedWorker, upstreamKeys, downstreamKeys };
+}
+
 export function WorkerTile({
   theme,
   worker,
   disabled,
+  highlight = "none",
+  fillRow = true,
+  onSelect,
   onRetryAgent,
 }: {
   theme: PluginTheme;
   worker: WorkflowWorkerItem;
   disabled?: boolean;
+  highlight?: DependencyHighlight;
+  fillRow?: boolean;
+  onSelect?: () => void;
   onRetryAgent?: (agentName: string) => void;
 }) {
   const c = theme.colors;
@@ -275,41 +386,52 @@ export function WorkerTile({
   const isFailed = worker.status === "failed";
   const isCached = worker.status === "cached";
 
-  const statusText = isRunning
-    ? worker.duration && worker.duration !== "running"
-      ? `Running · ${worker.duration}`
-      : "Running"
-    : isCached
-      ? "Cached · 0t"
-      : worker.duration
-        ? `${statusLabel(wStatus)} · ${worker.duration}`
-        : statusLabel(wStatus);
+  const statusText = !fillRow
+    ? isCached
+      ? "0t"
+      : worker.duration && worker.duration !== "running"
+        ? worker.duration
+        : statusLabel(wStatus)
+    : isRunning
+      ? worker.duration && worker.duration !== "running"
+        ? `Running · ${worker.duration}`
+        : "Running"
+      : isCached
+        ? "Cached · 0t"
+        : worker.duration
+          ? `${statusLabel(wStatus)} · ${worker.duration}`
+          : statusLabel(wStatus);
 
-  return (
-    <View
-      style={[
-        {
-          flex: 1,
-          minWidth: 0,
-          backgroundColor: c.surface0,
-          borderRadius: 8,
-          padding: 10,
-          gap: 7,
-          borderWidth: 1,
-          borderColor: isRunning
-            ? withAlpha(fg, 0.45)
-            : isFailed
-              ? withAlpha(c.statusDanger, 0.45)
-              : c.border,
-        },
-      ]}
-    >
+  const borderColor =
+    highlight === "selected"
+      ? c.accent
+      : highlight === "upstream" || highlight === "downstream"
+        ? statusTextColor(c, "running")
+        : isRunning
+          ? withAlpha(fg, 0.45)
+          : isFailed
+            ? withAlpha(c.statusDanger, 0.45)
+            : c.border;
+
+  const containerStyle: ViewStyle = {
+    ...(fillRow ? { flex: 1, minWidth: 0 } : { width: "100%" }),
+    backgroundColor: highlight === "selected" ? c.surface1 : c.surface0,
+    borderRadius: 8,
+    padding: 9,
+    gap: 6,
+    borderWidth: 1,
+    borderColor,
+    opacity: highlight === "dimmed" ? 0.42 : 1,
+  };
+
+  const inner = (
+    <>
       <View
         style={{
           flexDirection: "row",
           alignItems: "center",
           justifyContent: "space-between",
-          gap: 8,
+          gap: 6,
         }}
       >
         <View
@@ -337,7 +459,7 @@ export function WorkerTile({
           </Text>
         </View>
 
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
           <View
             style={{
               paddingHorizontal: 6,
@@ -354,8 +476,8 @@ export function WorkerTile({
               style={[
                 tabularNums,
                 {
-                  fontSize: 10.5,
-                  lineHeight: 14,
+                  fontSize: 10,
+                  lineHeight: 13,
                   fontWeight: "600",
                   color: fg,
                 },
@@ -386,27 +508,41 @@ export function WorkerTile({
         </View>
       </View>
 
-      {worker.model || worker.worktree || (worker.dependsOn && worker.dependsOn.length > 0) ? (
+      {highlight === "upstream" ||
+      highlight === "downstream" ||
+      worker.model ||
+      worker.worktree ||
+      (worker.dependsOn && worker.dependsOn.length > 0) ? (
         <View
           style={{
             flexDirection: "row",
             flexWrap: "wrap",
             alignItems: "center",
-            gap: 5,
+            gap: 4,
           }}
         >
-          {worker.model ? <MetaChip theme={theme} label={worker.model} /> : null}
-          {worker.worktree ? (
+          {highlight === "upstream" ? (
             <MetaChip
               theme={theme}
-              icon="GitBranch"
-              label={worker.worktree}
+              label="upstream"
+              tone={statusTextColor(c, "running")}
             />
+          ) : null}
+          {highlight === "downstream" ? (
+            <MetaChip
+              theme={theme}
+              label="downstream"
+              tone={statusTextColor(c, "running")}
+            />
+          ) : null}
+          {worker.model ? <MetaChip theme={theme} label={worker.model} /> : null}
+          {worker.worktree ? (
+            <MetaChip theme={theme} icon="GitBranch" label={worker.worktree} />
           ) : null}
           {worker.dependsOn && worker.dependsOn.length > 0 ? (
             <MetaChip
               theme={theme}
-              label={`dep: ${worker.dependsOn.join(", ")}`}
+              label={`← ${worker.dependsOn.join(", ")}`}
             />
           ) : null}
         </View>
@@ -417,8 +553,8 @@ export function WorkerTile({
           style={{
             backgroundColor: c.surface1,
             borderRadius: 6,
-            paddingHorizontal: 8,
-            paddingVertical: 6,
+            paddingHorizontal: 7,
+            paddingVertical: 5,
             borderWidth: 1,
             borderColor: withAlpha(c.border, 0.7),
           }}
@@ -426,8 +562,8 @@ export function WorkerTile({
           <Text
             numberOfLines={2}
             style={{
-              fontSize: 11.5,
-              lineHeight: 16,
+              fontSize: 11,
+              lineHeight: 15,
               color: isFailed ? c.statusDanger : c.foregroundMuted,
               fontFamily: monoFontFamily,
             }}
@@ -436,8 +572,23 @@ export function WorkerTile({
           </Text>
         </View>
       ) : null}
-    </View>
+    </>
   );
+
+  if (onSelect) {
+    return (
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={`Inspect dependencies for ${worker.name}`}
+        onPress={onSelect}
+        style={containerStyle}
+      >
+        {inner}
+      </Pressable>
+    );
+  }
+
+  return <View style={containerStyle}>{inner}</View>;
 }
 
 export function resolvePhaseStatus(
@@ -456,12 +607,490 @@ export function resolvePhaseStatus(
   return "completed";
 }
 
+function GateBox({
+  theme,
+  gate,
+  compact,
+  disabled,
+  onRetryRun,
+}: {
+  theme: PluginTheme;
+  gate: NonNullable<WorkflowPhase["gate"]>;
+  compact: boolean;
+  disabled: boolean;
+  onRetryRun?: () => void;
+}) {
+  const c = theme.colors;
+  return (
+    <View
+      style={{
+        borderRadius: 7,
+        padding: 9,
+        gap: 6,
+        backgroundColor: c.surface0,
+        borderWidth: 1,
+        borderColor:
+          gate.status === "failed"
+            ? withAlpha(c.statusDanger, 0.45)
+            : c.border,
+      }}
+    >
+      <View
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 6,
+        }}
+      >
+        <View
+          style={{
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 5,
+            flex: 1,
+            minWidth: 0,
+          }}
+        >
+          <Icon
+            name="Terminal"
+            size={12}
+            color={
+              gate.status === "failed"
+                ? c.statusDanger
+                : gate.status === "passed"
+                  ? c.statusSuccess
+                  : c.foregroundMuted
+            }
+          />
+          <Text
+            numberOfLines={1}
+            style={{
+              fontSize: 11.5,
+              lineHeight: 15,
+              fontWeight: "600",
+              color: c.foreground,
+              fontFamily: monoFontFamily,
+              flexShrink: 1,
+            }}
+          >
+            $ {gate.command}
+          </Text>
+        </View>
+
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
+          <MetaChip
+            theme={theme}
+            label={
+              gate.status === "pending"
+                ? "pending"
+                : gate.status === "running"
+                  ? "running"
+                  : `exit ${gate.exitCode}`
+            }
+            tone={
+              gate.status === "passed"
+                ? c.statusSuccess
+                : gate.status === "failed"
+                  ? c.statusDanger
+                  : undefined
+            }
+          />
+          {gate.status === "failed" && onRetryRun ? (
+            <ActionButton
+              theme={theme}
+              title="Retry Run"
+              icon="RotateCw"
+              variant="primary"
+              compact={compact}
+              disabled={disabled}
+              onPress={onRetryRun}
+            />
+          ) : null}
+        </View>
+      </View>
+
+      {gate.output ? (
+        <Text
+          numberOfLines={5}
+          style={{
+            fontSize: 11,
+            lineHeight: 15.5,
+            color:
+              gate.status === "failed" ? c.statusDanger : c.foregroundMuted,
+            fontFamily: monoFontFamily,
+          }}
+        >
+          {gate.output}
+        </Text>
+      ) : null}
+    </View>
+  );
+}
+
 function chunkRows<T>(items: readonly T[], columns: number): T[][] {
   const rows: T[][] = [];
   for (let i = 0; i < items.length; i += columns) {
     rows.push(items.slice(i, i + columns));
   }
   return rows;
+}
+
+export function StageSwimlanes({
+  theme,
+  phases,
+  runStatus,
+  currentPhase,
+  resetKey,
+  columnWidth = 256,
+  compact = false,
+  disabled = false,
+  onRetryAgent,
+  onRetryRun,
+}: {
+  theme: PluginTheme;
+  phases: readonly WorkflowPhase[];
+  runStatus: string;
+  currentPhase?: string;
+  resetKey?: string;
+  columnWidth?: number;
+  compact?: boolean;
+  disabled?: boolean;
+  onRetryAgent?: (agentName: string) => void;
+  onRetryRun?: () => void;
+}) {
+  const c = theme.colors;
+  const [selectedWorkerKey, setSelectedWorkerKey] = useState<string | null>(null);
+
+  useEffect(() => {
+    setSelectedWorkerKey(null);
+  }, [resetKey]);
+
+  const depState = useMemo(
+    () => computeDependencyRelation(phases, selectedWorkerKey),
+    [phases, selectedWorkerKey]
+  );
+
+  if (phases.length === 0) {
+    return (
+      <View
+        style={{
+          paddingVertical: 14,
+          paddingHorizontal: 12,
+          borderRadius: 8,
+          backgroundColor: c.surface0,
+          ...raisedRing(c),
+        }}
+      >
+        <Text style={{ fontSize: 12, color: c.foregroundMuted }}>
+          Waiting for the first stage to start…
+        </Text>
+      </View>
+    );
+  }
+
+  return (
+    <View style={{ gap: 8 }}>
+      {depState.selectedWorker ? (
+        <View
+          style={{
+            flexDirection: "row",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 8,
+            paddingHorizontal: 9,
+            paddingVertical: 5,
+            borderRadius: 6,
+            backgroundColor: c.surface0,
+            borderWidth: 1,
+            borderColor: withAlpha(c.accent, 0.35),
+          }}
+        >
+          <Text
+            numberOfLines={1}
+            style={[
+              tabularNums,
+              {
+                fontSize: 11.5,
+                color: c.foregroundMuted,
+                flex: 1,
+              },
+            ]}
+          >
+            Focus:{" "}
+            <Text style={{ color: c.foreground, fontFamily: monoFontFamily, fontWeight: "600" }}>
+              {depState.selectedWorker.name}
+            </Text>
+            {" · "}
+            {depState.selectedWorker.dependsOn?.length ?? 0} upstream
+            {" · "}
+            {depState.downstreamKeys.size > 0 ? "linked downstream" : "leaf node"}
+          </Text>
+          <Pressable
+            accessibilityRole="button"
+            onPress={() => setSelectedWorkerKey(null)}
+            style={{ paddingHorizontal: 6, paddingVertical: 2 }}
+          >
+            <Text style={{ fontSize: 11, color: statusTextColor(c, "running"), fontWeight: "600" }}>
+              Clear
+            </Text>
+          </Pressable>
+        </View>
+      ) : null}
+
+      <ScrollView
+        horizontal
+        showsHorizontalScrollIndicator
+        contentContainerStyle={{
+          flexDirection: "row",
+          alignItems: "flex-start",
+          paddingBottom: 4,
+        }}
+      >
+        {phases.map((phase, idx) => {
+          const pStatus = resolvePhaseStatus(
+            phase,
+            idx,
+            phases.length,
+            runStatus,
+            currentPhase
+          );
+          const fg = statusTextColor(c, pStatus);
+          const workers = phase.workers ?? [];
+          const activeCount = workers.filter((w) => w.status === "running").length;
+          const isLast = idx === phases.length - 1;
+
+          const nextPhase = !isLast ? phases[idx + 1] : null;
+          const nextStatus = nextPhase
+            ? resolvePhaseStatus(
+                nextPhase,
+                idx + 1,
+                phases.length,
+                runStatus,
+                currentPhase
+              )
+            : null;
+          const connectorColor =
+            nextStatus === "running"
+              ? statusTextColor(c, "running")
+              : nextStatus === "failed"
+                ? c.statusDanger
+                : nextStatus === "completed"
+                  ? c.statusSuccess
+                  : c.border;
+
+          return (
+            <View
+              key={`${idx}:${phase.title}`}
+              style={{ flexDirection: "row", alignItems: "flex-start" }}
+            >
+              <View
+                style={{
+                  width: columnWidth,
+                  borderRadius: 9,
+                  backgroundColor: c.surface1,
+                  borderWidth: 1,
+                  borderColor:
+                    pStatus === "running"
+                      ? withAlpha(fg, 0.42)
+                      : pStatus === "failed"
+                        ? withAlpha(c.statusDanger, 0.45)
+                        : c.border,
+                  overflow: "hidden",
+                }}
+              >
+                {pStatus === "running" || pStatus === "failed" ? (
+                  <View
+                    style={{
+                      height: 2,
+                      width: "100%",
+                      backgroundColor:
+                        pStatus === "failed" ? c.statusDanger : c.accent,
+                    }}
+                  />
+                ) : null}
+
+                <View
+                  style={{
+                    paddingHorizontal: 10,
+                    paddingVertical: 8,
+                    borderBottomWidth: 1,
+                    borderBottomColor: c.border,
+                    backgroundColor: c.surface0,
+                    gap: 4,
+                  }}
+                >
+                  <View
+                    style={{
+                      flexDirection: "row",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 6,
+                    }}
+                  >
+                    <View
+                      style={{
+                        flexDirection: "row",
+                        alignItems: "center",
+                        gap: 6,
+                        flex: 1,
+                        minWidth: 0,
+                      }}
+                    >
+                      <Icon name={statusIconName(pStatus)} size={13} color={fg} />
+                      <Text
+                        numberOfLines={1}
+                        style={{
+                          fontSize: 12,
+                          lineHeight: 16,
+                          fontWeight: "600",
+                          color:
+                            pStatus === "pending"
+                              ? c.foregroundMuted
+                              : pStatus === "failed"
+                                ? c.statusDanger
+                                : c.foreground,
+                          flexShrink: 1,
+                        }}
+                      >
+                        {phase.title}
+                      </Text>
+                    </View>
+
+                    <Text
+                      style={[
+                        tabularNums,
+                        {
+                          fontSize: 10.5,
+                          fontWeight: "600",
+                          color: fg,
+                        },
+                      ]}
+                    >
+                      #{idx + 1}
+                    </Text>
+                  </View>
+
+                  <View
+                    style={{
+                      flexDirection: "row",
+                      alignItems: "center",
+                      flexWrap: "wrap",
+                      gap: 5,
+                    }}
+                  >
+                    <Text
+                      style={[
+                        tabularNums,
+                        { fontSize: 10.5, color: c.foregroundMuted },
+                      ]}
+                    >
+                      {workers.length > 0
+                        ? `${workers.length} worker${workers.length === 1 ? "" : "s"}${activeCount > 0 ? ` · ${activeCount} active` : ""}`
+                        : phase.gate
+                          ? "Shell gate"
+                          : statusLabel(pStatus)}
+                    </Text>
+                    {phase.rounds && phase.rounds > 1 ? (
+                      <MetaChip theme={theme} label={`Round ${phase.rounds}`} />
+                    ) : null}
+                  </View>
+                </View>
+
+                <View style={{ padding: 8, gap: 7 }}>
+                  {workers.map((worker, wIdx) => {
+                    const keys = workerKeys(worker);
+                    const primaryKey = worker.id ?? worker.name;
+                    let highlight: DependencyHighlight = "none";
+                    if (selectedWorkerKey) {
+                      if (keys.includes(selectedWorkerKey)) {
+                        highlight = "selected";
+                      } else if (keys.some((k) => depState.upstreamKeys.has(k))) {
+                        highlight = "upstream";
+                      } else if (keys.some((k) => depState.downstreamKeys.has(k))) {
+                        highlight = "downstream";
+                      } else {
+                        highlight = "dimmed";
+                      }
+                    }
+
+                    return (
+                      <WorkerTile
+                        key={worker.id ?? `${worker.name}-${wIdx}`}
+                        theme={theme}
+                        worker={worker}
+                        fillRow={false}
+                        highlight={highlight}
+                        disabled={disabled}
+                        onSelect={() =>
+                          setSelectedWorkerKey((prev) =>
+                            prev === primaryKey ? null : primaryKey
+                          )
+                        }
+                        onRetryAgent={onRetryAgent}
+                      />
+                    );
+                  })}
+
+                  {phase.gate ? (
+                    <GateBox
+                      theme={theme}
+                      gate={phase.gate}
+                      compact={compact}
+                      disabled={disabled}
+                      onRetryRun={onRetryRun}
+                    />
+                  ) : null}
+
+                  {workers.length === 0 && !phase.gate ? (
+                    <View
+                      style={{
+                        paddingVertical: 10,
+                        paddingHorizontal: 8,
+                        borderRadius: 6,
+                        backgroundColor: c.surface0,
+                        borderWidth: 1,
+                        borderColor: c.border,
+                      }}
+                    >
+                      <Text style={{ fontSize: 11, color: c.foregroundMuted }}>
+                        {pStatus === "pending"
+                          ? "Waiting on upstream dependencies…"
+                          : pStatus === "running"
+                            ? "Stage executing…"
+                            : "Completed"}
+                      </Text>
+                    </View>
+                  ) : null}
+                </View>
+              </View>
+
+              {!isLast ? (
+                <View
+                  style={{
+                    width: 24,
+                    paddingTop: 22,
+                    alignItems: "center",
+                    justifyContent: "center",
+                    flexDirection: "row",
+                  }}
+                >
+                  <View
+                    style={{
+                      width: 6,
+                      height: 1,
+                      backgroundColor: withAlpha(connectorColor, 0.65),
+                    }}
+                  />
+                  <Icon name="ChevronRight" size={13} color={connectorColor} />
+                </View>
+              ) : null}
+            </View>
+          );
+        })}
+      </ScrollView>
+    </View>
+  );
 }
 
 export function StagePipeline({
@@ -715,111 +1344,13 @@ export function StagePipeline({
                   ) : null}
 
                   {phase.gate ? (
-                    <View
-                      style={{
-                        borderRadius: 7,
-                        padding: 9,
-                        gap: 6,
-                        backgroundColor: c.surface0,
-                        borderWidth: 1,
-                        borderColor:
-                          phase.gate.status === "failed"
-                            ? withAlpha(c.statusDanger, 0.45)
-                            : c.border,
-                      }}
-                    >
-                      <View
-                        style={{
-                          flexDirection: "row",
-                          alignItems: "center",
-                          justifyContent: "space-between",
-                          gap: 8,
-                        }}
-                      >
-                        <View
-                          style={{
-                            flexDirection: "row",
-                            alignItems: "center",
-                            gap: 6,
-                            flex: 1,
-                            minWidth: 0,
-                          }}
-                        >
-                          <Icon
-                            name="Terminal"
-                            size={12}
-                            color={
-                              phase.gate.status === "failed"
-                                ? c.statusDanger
-                                : phase.gate.status === "passed"
-                                  ? c.statusSuccess
-                                  : c.foregroundMuted
-                            }
-                          />
-                          <Text
-                            numberOfLines={1}
-                            style={{
-                              fontSize: 11.5,
-                              lineHeight: 16,
-                              fontWeight: "600",
-                              color: c.foreground,
-                              fontFamily: monoFontFamily,
-                              flexShrink: 1,
-                            }}
-                          >
-                            $ {phase.gate.command}
-                          </Text>
-                        </View>
-
-                        <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-                          <MetaChip
-                            theme={theme}
-                            label={
-                              phase.gate.status === "pending"
-                                ? "pending"
-                                : phase.gate.status === "running"
-                                  ? "running"
-                                  : `exit ${phase.gate.exitCode}`
-                            }
-                            tone={
-                              phase.gate.status === "passed"
-                                ? c.statusSuccess
-                                : phase.gate.status === "failed"
-                                  ? c.statusDanger
-                                  : undefined
-                            }
-                          />
-                          {phase.gate.status === "failed" && onRetryRun ? (
-                            <ActionButton
-                              theme={theme}
-                              title="Retry Run"
-                              icon="RotateCw"
-                              variant="primary"
-                              compact={compact}
-                              disabled={disabled}
-                              onPress={onRetryRun}
-                            />
-                          ) : null}
-                        </View>
-                      </View>
-
-                      {phase.gate.output ? (
-                        <Text
-                          numberOfLines={5}
-                          style={{
-                            fontSize: 11,
-                            lineHeight: 16,
-                            color:
-                              phase.gate.status === "failed"
-                                ? c.statusDanger
-                                : c.foregroundMuted,
-                            fontFamily: monoFontFamily,
-                          }}
-                        >
-                          {phase.gate.output}
-                        </Text>
-                      ) : null}
-                    </View>
+                    <GateBox
+                      theme={theme}
+                      gate={phase.gate}
+                      compact={compact}
+                      disabled={disabled}
+                      onRetryRun={onRetryRun}
+                    />
                   ) : null}
                 </View>
               ) : null}
@@ -829,4 +1360,28 @@ export function StagePipeline({
       })}
     </View>
   );
+}
+
+export function StageView({
+  mode,
+  columnWidth,
+  ...props
+}: {
+  mode: StageViewMode;
+  columnWidth?: number;
+  theme: PluginTheme;
+  phases: readonly WorkflowPhase[];
+  runStatus: string;
+  currentPhase?: string;
+  resetKey?: string;
+  compact?: boolean;
+  disabled?: boolean;
+  defaultExpandAll?: boolean;
+  onRetryAgent?: (agentName: string) => void;
+  onRetryRun?: () => void;
+}) {
+  if (mode === "lanes") {
+    return <StageSwimlanes {...props} columnWidth={columnWidth} />;
+  }
+  return <StagePipeline {...props} />;
 }

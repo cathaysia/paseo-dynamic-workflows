@@ -13,10 +13,12 @@ import {
   ActionButton,
   CachePill,
   MetaChip,
-  StagePipeline,
+  StageView,
+  StageViewToggle,
   StatusPill,
   formatElapsed,
   resolvePhaseStatus,
+  type StageViewMode,
 } from "./components";
 import {
   monoFontFamily,
@@ -65,6 +67,9 @@ export function WorkflowTimelineCard({
   const deleteWorkflow = useRpc(deleteWorkflowRpc);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [viewMode, setViewMode] = useState<StageViewMode>(
+    compact ? "list" : "lanes"
+  );
 
   const runStatus = data.status as SemanticStatus;
   const accentSignal = statusTextColor(c, runStatus);
@@ -264,6 +269,11 @@ export function WorkflowTimelineCard({
             compact={compact}
           />
           <StatusPill theme={theme} status={runStatus} />
+          <StageViewToggle
+            theme={theme}
+            mode={viewMode}
+            onChange={setViewMode}
+          />
           {data.status === "running" ? (
             <ActionButton
               theme={theme}
@@ -311,7 +321,9 @@ export function WorkflowTimelineCard({
       </View>
 
       <View style={{ padding: 12, gap: 10 }}>
-        <StagePipeline
+        <StageView
+          mode={viewMode}
+          columnWidth={248}
           theme={theme}
           phases={phases}
           runStatus={data.status}

@@ -21,10 +21,12 @@ import {
   ActionButton,
   CachePill,
   MetaChip,
-  StagePipeline,
+  StageView,
+  StageViewToggle,
   StatusPill,
   formatElapsed,
   resolvePhaseStatus,
+  type StageViewMode,
 } from "./components";
 import {
   monoFontFamily,
@@ -196,6 +198,9 @@ export function WorkflowTopologyViewer({
   const [modelOverride, setModelOverride] = useState("");
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [viewMode, setViewMode] = useState<StageViewMode>(
+    compact ? "list" : "lanes"
+  );
 
   const maxConcurrency = CONCURRENCY_OPTIONS[concurrencyIdx];
 
@@ -1054,6 +1059,11 @@ export function WorkflowTopologyViewer({
                       cachedCount={selectedRun.cachedStepsCount}
                       compact
                     />
+                    <StageViewToggle
+                      theme={theme}
+                      mode={viewMode}
+                      onChange={setViewMode}
+                    />
                   </View>
 
                   {selectedRun.phases.length > 0 ? (
@@ -1135,7 +1145,9 @@ export function WorkflowTopologyViewer({
                   ) : null}
                 </View>
 
-                <StagePipeline
+                <StageView
+                  mode={viewMode}
+                  columnWidth={264}
                   theme={theme}
                   phases={selectedRun.phases}
                   runStatus={selectedRun.status}

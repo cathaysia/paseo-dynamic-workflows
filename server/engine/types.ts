@@ -3,11 +3,13 @@ export interface AgentConfig {
   model?: string;
   system?: string;
   isolation?: "worktree" | "local";
+  dependsOn?: string[];
 }
 
 export interface AskOptions {
   timeoutMs?: number;
   retries?: number;
+  dependsOn?: string[];
 }
 
 export interface AgentInstance {
@@ -42,4 +44,14 @@ export interface ArtifactOptions {
 
 export interface ArtifactContext {
   markdown(name: string, content: string, options?: ArtifactOptions): Promise<string>;
+}
+
+export interface PhaseScopeContext {
+  agent: (name?: string, configOrSystem?: string | AgentConfig) => AgentInstance;
+  world: WorldContext;
+}
+
+export interface PhaseFn {
+  (title: string): void;
+  <T>(title: string, fn: (ctx: PhaseScopeContext) => Promise<T> | T): Promise<T>;
 }

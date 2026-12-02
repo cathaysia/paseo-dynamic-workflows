@@ -29,9 +29,9 @@ Invoke `run_dynamic_workflow` automatically when ANY of these conditions hold:
 
 ## TypeScript Sandbox Primitives
 
-- `phase(title)`: Marks a visible pipeline stage in Paseo's timeline card and inspector panel.
-- `agent(name?, systemOrConfig?)`: Creates or reuses a subagent (`{ provider?, system?, isolation?: "worktree" | "local" }`).
-- `agent.ask<T>(prompt, { timeoutMs?, retries? })`: Queries a subagent, parses JSON or text into `<T>`, and caches by `(agentName, promptHash)`.
+- `phase(title)` or `await phase(title, async () => ...)`: Marks a stage in Paseo's swimlane pipeline. Scoped `phase(title, fn)` lets stages overlap and stream per-item downstream work without waiting for the entire upstream stage to finish.
+- `agent(name?, systemOrConfig?)`: Creates or reuses a subagent (`{ provider?, system?, isolation?: "worktree" | "local", dependsOn?: string[] }`).
+- `agent.ask<T>(prompt, { timeoutMs?, retries?, dependsOn? })`: Queries a subagent, parses JSON or text into `<T>`, and caches by `(agentName, promptHash)`.
 - `world.run(command, args, { cwd?, env?, timeoutMs? })`: Runs a shell command, returns `{ exitCode, stdout, stderr }`, and attaches a deterministic gate badge to the active phase.
 - `files.glob(pattern)` / `files.grep(pattern, filePattern?)`: Discovers workspace files and line matches.
 - `report(data)` / `log(message)`: Emits structured telemetry entries.

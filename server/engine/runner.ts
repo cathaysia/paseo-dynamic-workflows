@@ -1,4 +1,5 @@
 import type { PaseoAgentHandle, PaseoApi } from "@getpaseo/client";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { execFile } from "node:child_process";
 import {
   existsSync,
@@ -11,13 +12,13 @@ import * as nodeModule from "node:module";
 import { basename, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import vm from "node:vm";
-import type { WorkflowTimelineData } from "../../shared/timeline";
+import type { WorkflowTimelineData } from "../../shared/timeline.ts";
 import type {
   WorkflowPhase,
   WorkflowRunInput,
   WorkflowRunStatus,
   WorkflowWorkerItem,
-} from "../../shared/types";
+} from "../../shared/types.ts";
 import {
   SUBAGENT_NO_RECURSION_PROMPT,
   WORKFLOW_ROLE_LABEL,
@@ -31,10 +32,11 @@ import type {
   ArtifactContext,
   AskOptions,
   FilesContext,
+  PhaseScopeContext,
   WorldContext,
   WorldRunOptions,
   WorldRunResult,
-} from "./types";
+} from "./types.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -131,11 +133,24 @@ function deriveTitle(input: WorkflowRunInput): string | undefined {
 }
 
 function sanitizeBranchSegment(value: string): string {
-  return value
-    .toLowerCase()
-    .replace(/[^a-z0-9-]+/g, "-")
-    .replace(/^-+|-+$/g, "")
-    .slice(0, 32) || "worker";
+  return (
+    value
+      .toLowerCase()
+      .replace(/[^a-z0-9-]+/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 32) || "worker"
+  );
+}
+
+function mergeDependsOn(
+  a?: readonly string[],
+  b?: readonly string[]
+): string[] | undefined {
+  const merged = [...(a ?? []), ...(b ?? [])]
+    .map((dep) => dep.trim())
+    .filter(Boolean);
+  if (merged.length === 0) return undefined;
+  return [...new Set(merged)];
 }
 
 export class WorkflowRunner {
@@ -210,6 +225,11 @@ export class WorkflowRunner {
     const activeRunState = { agentHandles, cancelled: false };
     this.activeRuns.set(runId, activeRunState);
 
+    const phaseStorage = new AsyncLocalStorage<WorkflowPhase>();
+    const scopedInFlight = new Map<WorkflowPhase, number>();
+    const closedByAdvance = new Set<WorkflowPhase>();
+    const failedPhases = new Set<WorkflowPhase>();
+
     const status: WorkflowRunStatus = {
       runId,
       title: deriveTitle(input),
@@ -246,18 +266,84 @@ export class WorkflowRunner {
       void syncTimeline();
     };
 
+    const phaseHasActiveWork = (target: WorkflowPhase): boolean => {
+      if ((scopedInFlight.get(target) ?? 0) > 0) return true;
+      if (target.workers?.some((w) => w.status === "running")) return true;
+      if (target.gate?.status === "running") return true;
+      return false;
+    };
+
+    const phaseHasFailure = (target: WorkflowPhase): boolean => {
+      if (failedPhases.has(target)) return true;
+      if (target.workers?.some((w) => w.status === "failed")) return true;
+      if (target.gate?.status === "failed") return true;
+      return false;
+    };
+
+    const refreshPhaseStatus = (target: WorkflowPhase, forceSettle = false) => {
+      if (phaseHasActiveWork(target)) {
+        target.status = "running";
+        return;
+      }
+      if (phaseHasFailure(target)) {
+        target.status = "failed";
+        return;
+      }
+      if (
+        forceSettle ||
+        closedByAdvance.has(target) ||
+        scopedInFlight.has(target)
+      ) {
+        target.status = "completed";
+      }
+    };
+
+    const updateCurrentPhaseLabel = () => {
+      const runningPhases = status.phases.filter((p) => p.status === "running");
+      if (runningPhases.length === 1) {
+        status.currentPhase = runningPhases[0].title;
+      } else if (runningPhases.length > 1) {
+        status.currentPhase = runningPhases.map((p) => p.title).join(" + ");
+      } else if (status.phases.length > 0) {
+        status.currentPhase = status.phases[status.phases.length - 1].title;
+      }
+    };
+
     persistAndSync();
 
-    const ensureActivePhase = (fallbackTitle = "Workflow Execution"): WorkflowPhase => {
+    const getOrCreatePhase = (
+      title: string,
+      reuseExisting: boolean
+    ): WorkflowPhase => {
+      if (reuseExisting) {
+        const existing = status.phases.find((p) => p.title === title);
+        if (existing) {
+          if (!existing.workers) existing.workers = [];
+          existing.status = "running";
+          return existing;
+        }
+      }
+      const created: WorkflowPhase = {
+        title,
+        timestamp: Date.now(),
+        status: "running",
+        workers: [],
+      };
+      status.phases.push(created);
+      return created;
+    };
+
+    const ensureActivePhase = (
+      fallbackTitle = "Workflow Execution"
+    ): WorkflowPhase => {
+      const scoped = phaseStorage.getStore();
+      if (scoped) {
+        if (!scoped.workers) scoped.workers = [];
+        return scoped;
+      }
       if (status.phases.length === 0) {
-        const created: WorkflowPhase = {
-          title: fallbackTitle,
-          timestamp: Date.now(),
-          status: "running",
-          workers: [],
-        };
-        status.phases.push(created);
-        status.currentPhase = fallbackTitle;
+        const created = getOrCreatePhase(fallbackTitle, false);
+        updateCurrentPhaseLabel();
         return created;
       }
       const current = status.phases[status.phases.length - 1];
@@ -282,39 +368,9 @@ export class WorkflowRunner {
       } else {
         targetPhase.workers.push(patch);
       }
+      refreshPhaseStatus(targetPhase);
+      updateCurrentPhaseLabel();
       persistAndSync();
-    };
-
-    const phase = (title: string) => {
-      if (activeRunState.cancelled) {
-        throw new Error("Workflow cancelled by user");
-      }
-      const prev = status.phases[status.phases.length - 1];
-      if (prev && prev.status === "running") {
-        const anyFailed = prev.workers?.some((w) => w.status === "failed") ||
-          prev.gate?.status === "failed";
-        prev.status = anyFailed ? "failed" : "completed";
-      }
-      status.currentPhase = title;
-      status.phases.push({
-        title,
-        timestamp: Date.now(),
-        status: "running",
-        workers: [],
-      });
-      persistAndSync();
-    };
-
-    const report = (payload: unknown) => {
-      status.reports.push({
-        payload: normalizeVmValue(payload),
-        timestamp: Date.now(),
-      });
-      persistAndSync();
-    };
-
-    const log = (msg: string) => {
-      console.log(`[workflow:${runId}] ${msg}`);
     };
 
     const parseResponse = <T>(text: string): T => {
@@ -334,7 +390,9 @@ export class WorkflowRunner {
       input.defaultProvider?.trim() ||
       "codex/gpt-5.4";
 
-    const agent = (
+    const createAgentInPhase = (
+      boundPhase?: WorkflowPhase
+    ) => (
       name?: string,
       configOrSystem?: string | AgentConfig
     ): AgentInstance => {
@@ -363,8 +421,9 @@ export class WorkflowRunner {
             throw new Error("Workflow cancelled by user");
           }
 
-          const currentPhase = ensureActivePhase();
-          const workerId = `${status.phases.length}:${agentName}`;
+          const currentPhase = boundPhase ?? ensureActivePhase();
+          const dependsOn = mergeDependsOn(config.dependsOn, options?.dependsOn);
+          const workerId = agentName;
 
           const cached = workflowCache.getCachedStep(agentName, prompt);
           if (cached !== null) {
@@ -375,6 +434,7 @@ export class WorkflowRunner {
               model: provider,
               status: "cached",
               duration: "0t (cached)",
+              dependsOn,
               worktree: branchName,
               outputSnippet: summarizeSnippet(cached.value),
             });
@@ -388,6 +448,7 @@ export class WorkflowRunner {
             model: provider,
             status: "running",
             duration: "running",
+            dependsOn,
             worktree: branchName,
             outputSnippet: summarizeSnippet(prompt, 90),
           });
@@ -464,6 +525,7 @@ export class WorkflowRunner {
                   model: provider,
                   status: "completed",
                   duration: formatDuration(Date.now() - startedMs),
+                  dependsOn,
                   worktree: branchName,
                   outputSnippet: summarizeSnippet(parsed),
                 });
@@ -477,6 +539,7 @@ export class WorkflowRunner {
                     model: provider,
                     status: "failed",
                     duration: formatDuration(Date.now() - startedMs),
+                    dependsOn,
                     worktree: branchName,
                     outputSnippet: summarizeSnippet(
                       err instanceof Error ? err.message : String(err)
@@ -493,7 +556,7 @@ export class WorkflowRunner {
       };
     };
 
-    const world: WorldContext = {
+    const createWorldInPhase = (boundPhase?: WorkflowPhase): WorldContext => ({
       async run(
         command: string,
         args: string[] = [],
@@ -502,13 +565,15 @@ export class WorkflowRunner {
         if (activeRunState.cancelled) {
           throw new Error("Workflow cancelled by user");
         }
-        const currentPhase = ensureActivePhase("Deterministic Gate");
+        const currentPhase = boundPhase ?? ensureActivePhase("Deterministic Gate");
         const displayCommand = [command, ...args].join(" ");
         currentPhase.gate = {
           command: displayCommand,
           exitCode: 0,
           status: "running",
         };
+        refreshPhaseStatus(currentPhase);
+        updateCurrentPhaseLabel();
         persistAndSync();
 
         const cwd = options.cwd ? resolve(input.cwd, options.cwd) : input.cwd;
@@ -527,6 +592,8 @@ export class WorkflowRunner {
             status: "passed",
             output: tailOutput(outText || errText),
           };
+          refreshPhaseStatus(currentPhase);
+          updateCurrentPhaseLabel();
           persistAndSync();
           return { exitCode: 0, stdout: outText, stderr: errText };
         } catch (err: any) {
@@ -546,6 +613,8 @@ export class WorkflowRunner {
             status: "failed",
             output: tailOutput(errText || outText),
           };
+          refreshPhaseStatus(currentPhase);
+          updateCurrentPhaseLabel();
           persistAndSync();
           return {
             exitCode,
@@ -554,6 +623,76 @@ export class WorkflowRunner {
           };
         }
       },
+    });
+
+    const agent = createAgentInPhase();
+    const world = createWorldInPhase();
+
+    function phase(title: string): void;
+    function phase<T>(
+      title: string,
+      fn: (ctx: PhaseScopeContext) => Promise<T> | T
+    ): Promise<T>;
+    function phase<T>(
+      title: string,
+      fn?: (ctx: PhaseScopeContext) => Promise<T> | T
+    ): void | Promise<T> {
+      if (activeRunState.cancelled) {
+        throw new Error("Workflow cancelled by user");
+      }
+
+      if (typeof fn === "function") {
+        const targetPhase = getOrCreatePhase(title, true);
+        scopedInFlight.set(targetPhase, (scopedInFlight.get(targetPhase) ?? 0) + 1);
+        targetPhase.status = "running";
+        updateCurrentPhaseLabel();
+        persistAndSync();
+
+        const stageCtx: PhaseScopeContext = {
+          agent: createAgentInPhase(targetPhase),
+          world: createWorldInPhase(targetPhase),
+        };
+
+        return phaseStorage.run(targetPhase, async () => {
+          try {
+            return await fn(stageCtx);
+          } catch (err) {
+            failedPhases.add(targetPhase);
+            targetPhase.status = "failed";
+            throw err;
+          } finally {
+            const remaining = Math.max(
+              0,
+              (scopedInFlight.get(targetPhase) ?? 1) - 1
+            );
+            scopedInFlight.set(targetPhase, remaining);
+            refreshPhaseStatus(targetPhase);
+            updateCurrentPhaseLabel();
+            persistAndSync();
+          }
+        });
+      }
+
+      const prev = status.phases[status.phases.length - 1];
+      if (prev && prev.status === "running") {
+        closedByAdvance.add(prev);
+        refreshPhaseStatus(prev);
+      }
+      getOrCreatePhase(title, false);
+      updateCurrentPhaseLabel();
+      persistAndSync();
+    }
+
+    const report = (payload: unknown) => {
+      status.reports.push({
+        payload: normalizeVmValue(payload),
+        timestamp: Date.now(),
+      });
+      persistAndSync();
+    };
+
+    const log = (msg: string) => {
+      console.log(`[workflow:${runId}] ${msg}`);
     };
 
     const files: FilesContext = {
@@ -681,12 +820,10 @@ export class WorkflowRunner {
         timeout: 3_600_000,
       });
 
-      const lastPhase = status.phases[status.phases.length - 1];
-      if (lastPhase && lastPhase.status === "running") {
-        const anyFailed =
-          lastPhase.workers?.some((w) => w.status === "failed") ||
-          lastPhase.gate?.status === "failed";
-        lastPhase.status = anyFailed ? "failed" : "completed";
+      for (const p of status.phases) {
+        if (p.status === "running") {
+          refreshPhaseStatus(p, true);
+        }
       }
 
       if (activeRunState.cancelled) {
@@ -701,9 +838,10 @@ export class WorkflowRunner {
       await timelineChain;
       return status;
     } catch (err: unknown) {
-      const lastPhase = status.phases[status.phases.length - 1];
-      if (lastPhase && lastPhase.status === "running") {
-        lastPhase.status = "failed";
+      for (const p of status.phases) {
+        if (p.status === "running") {
+          p.status = "failed";
+        }
       }
       status.status = activeRunState.cancelled ? "cancelled" : "failed";
       status.error = err instanceof Error ? err.message : String(err);

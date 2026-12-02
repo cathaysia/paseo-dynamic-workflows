@@ -455,6 +455,423 @@ describe("WorkflowRunner TypeScript execution, telemetry, caching, and concurren
     assert.equal(status.status, "completed");
     assert.equal(peakInFlight, 2);
   });
+
+  it("supports overlapping scoped phases, mid-run settlement, phase reuse, and dependsOn merging", async (t) => {
+    const { workDir, runner } = createRunnerFixture(t);
+    const releases = new Map<string, () => void>();
+    const waiters = new Map<string, Array<() => void>>();
+    const timelineSnapshots: Array<Record<string, any>> = [];
+    const snapshotWaiters: Array<() => void> = [];
+    const seenPrompts: Array<{ title: string; prompt: string }> = [];
+
+    const waitForWorker = (title: string, runPromise: Promise<any>) => {
+      if (releases.has(title)) return Promise.resolve();
+      const arrived = new Promise<void>((resolve) => {
+        const list = waiters.get(title) ?? [];
+        list.push(resolve);
+        waiters.set(title, list);
+      });
+      return Promise.race([
+        arrived,
+        runPromise.then((res) => {
+          throw new Error(
+            `Workflow ended (${res.status}) before '${title}' started: ${res.error ?? "no error"}`
+          );
+        }),
+      ]);
+    };
+
+    const waitForSnapshot = (
+      predicate: (snap: Record<string, any>) => boolean,
+      runPromise: Promise<any>
+    ) => {
+      if (timelineSnapshots.some(predicate)) return Promise.resolve();
+      const matched = new Promise<void>((resolve) => {
+        const check = () => {
+          if (timelineSnapshots.some(predicate)) {
+            resolve();
+          } else {
+            snapshotWaiters.push(check);
+          }
+        };
+        snapshotWaiters.push(check);
+      });
+      return Promise.race([
+        matched,
+        runPromise.then((res) => {
+          if (timelineSnapshots.some(predicate)) return;
+          throw new Error(
+            `Workflow ended (${res.status}) without matching timeline snapshot.`
+          );
+        }),
+      ]);
+    };
+
+    const paseo = {
+      agents: {
+        ref() {
+          return {
+            timeline: {
+              async append(item: Record<string, any>) {
+                timelineSnapshots.push(item.data);
+                const pending = snapshotWaiters.splice(0, snapshotWaiters.length);
+                for (const fn of pending) fn();
+                return { seq: timelineSnapshots.length, epoch: "e1" };
+              },
+            },
+          };
+        },
+        async create(options: Record<string, any>) {
+          seenPrompts.push({ title: options.title, prompt: options.prompt });
+          return {
+            async send() {},
+            async waitForFinish() {
+              await new Promise<void>((resolve) => {
+                releases.set(options.title, resolve);
+                waiters.get(options.title)?.forEach((fn) => fn());
+                waiters.delete(options.title);
+              });
+              return {
+                status: "idle",
+                lastMessage: JSON.stringify({ worker: options.title }),
+              };
+            },
+            async archive() {
+              return {};
+            },
+          };
+        },
+      },
+    } as any;
+
+    const runPromise = runner.run(
+      {
+        cwd: workDir,
+        parentAgentId: "parent-pipe",
+        maxConcurrency: 4,
+        script: `
+          const streamA = phase("Audit", async (ctx) => {
+            return await ctx.agent("auditor-a").ask("Audit A");
+          }).then((res) =>
+            phase("Review", async () => {
+              return await agent("reviewer-a", { dependsOn: [" auditor-a "] }).ask(
+                "Review " + res.worker,
+                { dependsOn: ["auditor-a", " ", "shared-plan"] }
+              );
+            })
+          );
+
+          const streamB = phase("Audit", async () => {
+            return await agent("auditor-b").ask("Audit B");
+          }).then((res) =>
+            phase("Review", async (ctx) => {
+              const out = await ctx.agent("reviewer-b", { dependsOn: ["auditor-b"] }).ask("Review " + res.worker);
+              await ctx.world.run(${JSON.stringify(process.execPath)}, ["-e", "console.log('review-gate')"]);
+              return out;
+            })
+          );
+
+          return await Promise.all([streamA, streamB]);
+        `,
+      },
+      paseo
+    );
+
+    await Promise.all([
+      waitForWorker("[WF] auditor-a", runPromise),
+      waitForWorker("[WF] auditor-b", runPromise),
+    ]);
+
+    // Finish auditor-a while auditor-b is STILL running -> Audit & Review overlap!
+    releases.get("[WF] auditor-a")!();
+    await waitForWorker("[WF] reviewer-a", runPromise);
+    await waitForSnapshot(
+      (s) =>
+        s.currentPhase === "Audit + Review" &&
+        s.phases.some((p: any) => p.title === "Audit" && p.status === "running") &&
+        s.phases.some((p: any) => p.title === "Review" && p.status === "running"),
+      runPromise
+    );
+
+    // Finish auditor-b while reviewers are STILL running -> Audit settles mid-run!
+    releases.get("[WF] auditor-b")!();
+    await waitForWorker("[WF] reviewer-b", runPromise);
+    await waitForSnapshot(
+      (s) =>
+        s.currentPhase === "Review" &&
+        s.phases.some((p: any) => p.title === "Audit" && p.status === "completed") &&
+        s.phases.some((p: any) => p.title === "Review" && p.status === "running"),
+      runPromise
+    );
+
+    releases.get("[WF] reviewer-a")!();
+    releases.get("[WF] reviewer-b")!();
+
+    const finalRun = await runPromise;
+    assert.equal(finalRun.status, "completed");
+    assert.deepEqual(finalRun.result, [
+      { worker: "[WF] reviewer-a" },
+      { worker: "[WF] reviewer-b" },
+    ]);
+    assert.ok(
+      seenPrompts.some(
+        (p) =>
+          p.title === "[WF] reviewer-a" &&
+          p.prompt === "Review [WF] auditor-a"
+      )
+    );
+    assert.deepEqual(
+      finalRun.phases.map((p) => ({
+        title: p.title,
+        status: p.status,
+        gateStatus: p.gate?.status,
+        workers: p.workers?.map((w) => ({
+          name: w.name,
+          dependsOn: w.dependsOn,
+          status: w.status,
+        })),
+      })),
+      [
+        {
+          title: "Audit",
+          status: "completed",
+          gateStatus: undefined,
+          workers: [
+            { name: "auditor-a", dependsOn: undefined, status: "completed" },
+            { name: "auditor-b", dependsOn: undefined, status: "completed" },
+          ],
+        },
+        {
+          title: "Review",
+          status: "completed",
+          gateStatus: "passed",
+          workers: [
+            {
+              name: "reviewer-a",
+              dependsOn: ["auditor-a", "shared-plan"],
+              status: "completed",
+            },
+            {
+              name: "reviewer-b",
+              dependsOn: ["auditor-b"],
+              status: "completed",
+            },
+          ],
+        },
+      ]
+    );
+
+    assert.ok(timelineSnapshots.length >= 4);
+    for (const snap of timelineSnapshots) {
+      WorkflowTimelineDataSchema.parse(snap);
+    }
+  });
+
+  it("keeps sequential previous phase running until its unawaited workers finish mid-run", async (t) => {
+    const { workDir, runner } = createRunnerFixture(t);
+    const releases = new Map<string, () => void>();
+    const waiters = new Map<string, Array<() => void>>();
+    const snapshots: Array<Record<string, any>> = [];
+    const snapWaiters: Array<() => void> = [];
+
+    const waitForWorker = (title: string, runPromise: Promise<any>) => {
+      if (releases.has(title)) return Promise.resolve();
+      const arrived = new Promise<void>((resolve) => {
+        const list = waiters.get(title) ?? [];
+        list.push(resolve);
+        waiters.set(title, list);
+      });
+      return Promise.race([
+        arrived,
+        runPromise.then((res) => {
+          throw new Error(`Workflow ended (${res.status}) before '${title}' started`);
+        }),
+      ]);
+    };
+
+    const waitForSnapshot = (
+      predicate: (snap: Record<string, any>) => boolean,
+      runPromise: Promise<any>
+    ) => {
+      if (snapshots.some(predicate)) return Promise.resolve();
+      const matched = new Promise<void>((resolve) => {
+        const check = () => {
+          if (snapshots.some(predicate)) resolve();
+          else snapWaiters.push(check);
+        };
+        snapWaiters.push(check);
+      });
+      return Promise.race([
+        matched,
+        runPromise.then((res) => {
+          if (snapshots.some(predicate)) return;
+          throw new Error(`Workflow ended (${res.status}) without matching snapshot.`);
+        }),
+      ]);
+    };
+
+    const paseo = {
+      agents: {
+        ref() {
+          return {
+            timeline: {
+              async append(item: Record<string, any>) {
+                snapshots.push(item.data);
+                for (const fn of snapWaiters.splice(0, snapWaiters.length)) fn();
+                return { seq: snapshots.length, epoch: "e1" };
+              },
+            },
+          };
+        },
+        async create(options: Record<string, any>) {
+          return {
+            async send() {},
+            async waitForFinish() {
+              await new Promise<void>((r) => {
+                releases.set(options.title, r);
+                waiters.get(options.title)?.forEach((fn) => fn());
+                waiters.delete(options.title);
+              });
+              return { status: "idle", lastMessage: "ok" };
+            },
+            async archive() {
+              return {};
+            },
+          };
+        },
+      },
+    } as any;
+
+    const runPromise = runner.run(
+      {
+        cwd: workDir,
+        parentAgentId: "parent-seq",
+        script: `
+          phase("Stage A");
+          const pA = agent("worker-a").ask("Work A");
+          phase("Stage B");
+          const pB = agent("worker-b").ask("Work B");
+          await Promise.all([pA, pB]);
+        `,
+      },
+      paseo
+    );
+
+    await Promise.all([
+      waitForWorker("[WF] worker-a", runPromise),
+      waitForWorker("[WF] worker-b", runPromise),
+    ]);
+
+    await waitForSnapshot(
+      (s) =>
+        s.currentPhase === "Stage A + Stage B" &&
+        s.phases.some((p: any) => p.title === "Stage A" && p.status === "running") &&
+        s.phases.some((p: any) => p.title === "Stage B" && p.status === "running"),
+      runPromise
+    );
+
+    // Release worker-a first while worker-b stays blocked: Stage A must settle mid-run!
+    releases.get("[WF] worker-a")!();
+    await waitForSnapshot(
+      (s) =>
+        s.currentPhase === "Stage B" &&
+        s.phases.some((p: any) => p.title === "Stage A" && p.status === "completed") &&
+        s.phases.some((p: any) => p.title === "Stage B" && p.status === "running"),
+      runPromise
+    );
+
+    releases.get("[WF] worker-b")!();
+
+    const res = await runPromise;
+    assert.equal(res.status, "completed");
+    assert.deepEqual(
+      res.phases.map((p) => ({
+        title: p.title,
+        status: p.status,
+        workers: p.workers?.map((w) => w.name),
+      })),
+      [
+        { title: "Stage A", status: "completed", workers: ["worker-a"] },
+        { title: "Stage B", status: "completed", workers: ["worker-b"] },
+      ]
+    );
+    for (const snap of snapshots) {
+      WorkflowTimelineDataSchema.parse(snap);
+    }
+  });
+
+  it("preserves failed status on a scoped phase when a sibling branch completes after another throws", async (t) => {
+    const { workDir, runner } = createRunnerFixture(t);
+    const releases = new Map<string, () => void>();
+    const waiters = new Map<string, Array<() => void>>();
+
+    const waitForWorker = (title: string, runPromise: Promise<any>) => {
+      if (releases.has(title)) return Promise.resolve();
+      const arrived = new Promise<void>((resolve) => {
+        const list = waiters.get(title) ?? [];
+        list.push(resolve);
+        waiters.set(title, list);
+      });
+      return Promise.race([
+        arrived,
+        runPromise.then((res) => {
+          throw new Error(`Workflow ended (${res.status}) before '${title}' started`);
+        }),
+      ]);
+    };
+
+    const paseo = {
+      agents: {
+        async create(options: Record<string, any>) {
+          return {
+            async send() {},
+            async waitForFinish() {
+              await new Promise<void>((r) => {
+                releases.set(options.title, r);
+                waiters.get(options.title)?.forEach((fn) => fn());
+                waiters.delete(options.title);
+              });
+              return { status: "idle", lastMessage: "ok" };
+            },
+            async archive() {
+              return {};
+            },
+          };
+        },
+      },
+    } as any;
+
+    const runPromise = runner.run(
+      {
+        cwd: workDir,
+        script: `
+          const s1 = phase("Audit", async (ctx) => {
+            await ctx.agent("a1").ask("A1");
+            throw new Error("audit assertion failed");
+          });
+          const s2 = phase("Audit", async (ctx) => {
+            return await ctx.agent("a2").ask("A2");
+          });
+          const settled = await Promise.allSettled([s1, s2]);
+          return settled.map((r) => r.status);
+        `,
+      },
+      paseo
+    );
+
+    await Promise.all([
+      waitForWorker("[WF] a1", runPromise),
+      waitForWorker("[WF] a2", runPromise),
+    ]);
+
+    releases.get("[WF] a1")!();
+    await new Promise((r) => setImmediate(r));
+    releases.get("[WF] a2")!();
+
+    const run = await runPromise;
+    assert.deepEqual(run.result, ["rejected", "fulfilled"]);
+    assert.equal(run.phases[0].status, "failed");
+  });
 });
 
 describe("WorkflowRunner error handling, retries, cancellation, and cache safety", () => {
