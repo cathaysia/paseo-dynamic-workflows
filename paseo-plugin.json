@@ -4,6 +4,6 @@
   "description": "Multi-agent dynamic workflow orchestration for Paseo with subagent topology, concurrency control, caching, and worktree isolation.",
   "media": [],
   "requirements": {
-    "paseo": ">=0.12.0"
+    "paseo": ">=0.16.0"
   }
 }

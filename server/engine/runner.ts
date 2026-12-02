@@ -1,28 +1,149 @@
+import type { PaseoAgentHandle, PaseoApi } from "@getpaseo/client";
 import { execFile } from "node:child_process";
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  writeFileSync,
+} from "node:fs";
+import * as nodeModule from "node:module";
+import { basename, join, resolve } from "node:path";
 import { promisify } from "node:util";
-import { readdirSync, statSync, readFileSync, writeFileSync, mkdirSync, existsSync } from "node:fs";
-import { join, resolve, dirname } from "node:path";
 import vm from "node:vm";
-import type { PaseoApi, PaseoAgentHandle } from "@getpaseo/client";
-import type { WorkflowRunInput, WorkflowRunStatus } from "../../shared/types";
-import { WorkflowCache } from "./cache";
-import { ConcurrencyLimiter } from "./limiter";
+import type { WorkflowTimelineData } from "../../shared/timeline";
+import type {
+  WorkflowPhase,
+  WorkflowRunInput,
+  WorkflowRunStatus,
+  WorkflowWorkerItem,
+} from "../../shared/types";
+import {
+  SUBAGENT_NO_RECURSION_PROMPT,
+  WORKFLOW_ROLE_LABEL,
+  WORKFLOW_SUBAGENT_ROLE,
+} from "../prompt.ts";
+import { WorkflowCache } from "./cache.ts";
+import { ConcurrencyLimiter } from "./limiter.ts";
 import type {
   AgentConfig,
   AgentInstance,
+  ArtifactContext,
   AskOptions,
+  FilesContext,
+  WorldContext,
   WorldRunOptions,
   WorldRunResult,
-  WorldContext,
-  FilesContext,
-  ArtifactContext,
 } from "./types";
 
 const execFileAsync = promisify(execFile);
 
+export function transpileWorkflowScript(source: string): string {
+  const wrapped = `(async () => {\n${source}\n})()`;
+  const stripFn = (
+    nodeModule as unknown as {
+      stripTypeScriptTypes?: (code: string, options?: { mode?: string }) => string;
+    }
+  ).stripTypeScriptTypes;
+  if (typeof stripFn === "function") {
+    return stripFn(wrapped, { mode: "transform" });
+  }
+  return wrapped;
+}
+
+export function toTimelineData(status: WorkflowRunStatus): WorkflowTimelineData {
+  const payload: WorkflowTimelineData = {
+    runId: status.runId,
+    status: status.status,
+    phases: status.phases,
+    reports: status.reports,
+    cachedStepsCount: status.cachedStepsCount,
+    liveStepsCount: status.liveStepsCount,
+    startedAt: status.startedAt,
+  };
+  if (status.title) payload.title = status.title;
+  if (status.scriptPath) payload.scriptPath = status.scriptPath;
+  if (status.currentPhase) payload.currentPhase = status.currentPhase;
+  if (status.completedAt !== undefined) payload.completedAt = status.completedAt;
+  if (status.result !== undefined) payload.result = status.result;
+  if (status.error) payload.error = status.error;
+  if (status.artifacts && status.artifacts.length > 0) {
+    payload.artifacts = status.artifacts;
+  }
+  return JSON.parse(JSON.stringify(payload)) as WorkflowTimelineData;
+}
+
+function formatDuration(ms: number): string {
+  if (ms < 1000) return `${Math.max(1, Math.round(ms))}ms`;
+  if (ms < 60_000) return `${(ms / 1000).toFixed(1)}s`;
+  const mins = Math.floor(ms / 60_000);
+  const secs = Math.round((ms % 60_000) / 1000);
+  return `${mins}m ${secs}s`;
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  return `${(bytes / 1024).toFixed(1)} KB`;
+}
+
+function normalizeVmValue<T>(value: T): T {
+  if (value === undefined || value === null || typeof value !== "object") {
+    return value;
+  }
+  try {
+    return JSON.parse(JSON.stringify(value)) as T;
+  } catch {
+    return value;
+  }
+}
+
+function summarizeSnippet(value: unknown, maxLen = 140): string {
+  if (value === undefined || value === null) return "";
+  const raw =
+    typeof value === "string"
+      ? value
+      : (() => {
+          try {
+            return JSON.stringify(value);
+          } catch {
+            return String(value);
+          }
+        })();
+  const compact = raw.replace(/\s+/g, " ").trim();
+  if (compact.length <= maxLen) return compact;
+  return `${compact.slice(0, maxLen - 1)}…`;
+}
+
+function tailOutput(text: string, maxLen = 1200): string {
+  const trimmed = text.trim();
+  if (!trimmed) return "";
+  if (trimmed.length <= maxLen) return trimmed;
+  return trimmed.slice(trimmed.length - maxLen);
+}
+
+function deriveTitle(input: WorkflowRunInput): string | undefined {
+  if (input.title?.trim()) return input.title.trim();
+  if (input.path?.trim()) {
+    const file = basename(input.path.trim()).replace(/\.[^.]+$/, "");
+    if (file) return file;
+  }
+  return undefined;
+}
+
+function sanitizeBranchSegment(value: string): string {
+  return value
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 32) || "worker";
+}
+
 export class WorkflowRunner {
   private cache: WorkflowCache;
-  private activeRuns = new Map<string, { agentHandles: Map<string, PaseoAgentHandle>; cancelled: boolean }>();
+  private activeRuns = new Map<
+    string,
+    { agentHandles: Map<string, PaseoAgentHandle>; cancelled: boolean }
+  >();
 
   constructor(cache?: WorkflowCache) {
     this.cache = cache || new WorkflowCache();
@@ -36,8 +157,14 @@ export class WorkflowRunner {
         try {
           if (typeof (handle as any).kill === "function") {
             await (handle as any).kill();
+          } else if (typeof handle.archive === "function") {
+            await handle.archive();
+          } else if (typeof handle.detach === "function") {
+            await handle.detach();
           }
-        } catch {}
+        } catch {
+          // Best-effort cleanup of child agents.
+        }
       }
       this.activeRuns.delete(runId);
     }
@@ -55,10 +182,14 @@ export class WorkflowRunner {
     agentName: string,
     paseo: PaseoApi
   ): Promise<WorkflowRunStatus> {
-    this.cache.invalidateStep(agentName);
     const input = this.cache.getRunInput(runId);
     if (!input) {
-      throw new Error(`Cannot retry: original input for run '${runId}' not found.`);
+      throw new Error(
+        `Cannot retry: original input for run '${runId}' not found.`
+      );
+    }
+    if (agentName.trim()) {
+      this.cache.invalidateStep(agentName.trim());
     }
     return await this.run(input, paseo, runId);
   }
@@ -66,9 +197,14 @@ export class WorkflowRunner {
   public async run(
     input: WorkflowRunInput,
     paseo: PaseoApi,
-    existingRunId?: string
+    existingRunId?: string,
+    onStart?: (runId: string) => void
   ): Promise<WorkflowRunStatus> {
-    const runId = existingRunId || `dwf-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+    const runId =
+      existingRunId ||
+      `dwf-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+    onStart?.(runId);
+
     const limiter = new ConcurrencyLimiter(input.maxConcurrency || 4);
     const agentHandles = new Map<string, PaseoAgentHandle>();
     const activeRunState = { agentHandles, cancelled: false };
@@ -76,54 +212,105 @@ export class WorkflowRunner {
 
     const status: WorkflowRunStatus = {
       runId,
+      title: deriveTitle(input),
+      scriptPath: input.path?.trim() || undefined,
       status: "running",
       phases: [],
       reports: [],
+      artifacts: [],
       cachedStepsCount: 0,
       liveStepsCount: 0,
       startedAt: Date.now(),
     };
 
-    const updateStatus = () => {
-      this.cache.saveRun(status, input);
+    let timelineChain: Promise<void> = Promise.resolve();
+    const syncTimeline = () => {
+      if (!input.parentAgentId) return timelineChain;
+      const snapshot = toTimelineData(status);
+      timelineChain = timelineChain
+        .then(async () => {
+          await paseo.agents.ref(input.parentAgentId!).timeline.append({
+            type: "plugin",
+            id: `wf-card-${status.runId}`,
+            kind: "workflow-card",
+            version: 1,
+            data: snapshot as any,
+          });
+        })
+        .catch(() => {});
+      return timelineChain;
     };
-    updateStatus();
 
-    const appendTimeline = async () => {
-      if (!input.parentAgentId) return;
-      try {
-        await paseo.agents.ref(input.parentAgentId).timeline.append({
-          type: "plugin",
-          id: `wf-card-${status.runId}`,
-          kind: "workflow-card",
-          version: 1,
-          data: JSON.parse(
-            JSON.stringify({
-              runId: status.runId,
-              status: status.status,
-              currentPhase: status.currentPhase || null,
-              phases: status.phases,
-              reports: status.reports,
-              cachedStepsCount: status.cachedStepsCount,
-              liveStepsCount: status.liveStepsCount,
-              result: status.result ?? null,
-              error: status.error ?? null,
-            })
-          ),
-        });
-      } catch {}
+    const persistAndSync = () => {
+      this.cache.saveRun(status, input);
+      void syncTimeline();
+    };
+
+    persistAndSync();
+
+    const ensureActivePhase = (fallbackTitle = "Workflow Execution"): WorkflowPhase => {
+      if (status.phases.length === 0) {
+        const created: WorkflowPhase = {
+          title: fallbackTitle,
+          timestamp: Date.now(),
+          status: "running",
+          workers: [],
+        };
+        status.phases.push(created);
+        status.currentPhase = fallbackTitle;
+        return created;
+      }
+      const current = status.phases[status.phases.length - 1];
+      if (!current.workers) current.workers = [];
+      return current;
+    };
+
+    const upsertWorker = (
+      targetPhase: WorkflowPhase,
+      patch: WorkflowWorkerItem
+    ) => {
+      if (!targetPhase.workers) targetPhase.workers = [];
+      const key = patch.id ?? patch.name;
+      const existingIdx = targetPhase.workers.findIndex(
+        (w) => (w.id ?? w.name) === key
+      );
+      if (existingIdx >= 0) {
+        targetPhase.workers[existingIdx] = {
+          ...targetPhase.workers[existingIdx],
+          ...patch,
+        };
+      } else {
+        targetPhase.workers.push(patch);
+      }
+      persistAndSync();
     };
 
     const phase = (title: string) => {
-      if (activeRunState.cancelled) throw new Error("Workflow cancelled by user");
+      if (activeRunState.cancelled) {
+        throw new Error("Workflow cancelled by user");
+      }
+      const prev = status.phases[status.phases.length - 1];
+      if (prev && prev.status === "running") {
+        const anyFailed = prev.workers?.some((w) => w.status === "failed") ||
+          prev.gate?.status === "failed";
+        prev.status = anyFailed ? "failed" : "completed";
+      }
       status.currentPhase = title;
-      status.phases.push({ title, timestamp: Date.now() });
-      updateStatus();
+      status.phases.push({
+        title,
+        timestamp: Date.now(),
+        status: "running",
+        workers: [],
+      });
+      persistAndSync();
     };
 
-    const report = (payload: any) => {
-      status.reports.push({ payload, timestamp: Date.now() });
-      updateStatus();
+    const report = (payload: unknown) => {
+      status.reports.push({
+        payload: normalizeVmValue(payload),
+        timestamp: Date.now(),
+      });
+      persistAndSync();
     };
 
     const log = (msg: string) => {
@@ -142,37 +329,70 @@ export class WorkflowRunner {
       }
     };
 
+    const resolvedDefaultProvider =
+      input.subagentModel?.trim() ||
+      input.defaultProvider?.trim() ||
+      "codex/gpt-5.4";
+
     const agent = (
       name?: string,
       configOrSystem?: string | AgentConfig
     ): AgentInstance => {
-      const agentName = name || `agent-${Math.random().toString(36).slice(2, 7)}`;
+      const agentName =
+        name || `agent-${Math.random().toString(36).slice(2, 7)}`;
       const config: AgentConfig =
         typeof configOrSystem === "string"
           ? { system: configOrSystem }
           : configOrSystem || {};
 
       const provider =
-        config.provider || input.subagentModel || "default";
+        config.provider || config.model || resolvedDefaultProvider;
+      const branchName =
+        config.isolation === "worktree"
+          ? `wf-${sanitizeBranchSegment(runId)}-${sanitizeBranchSegment(agentName)}`
+          : undefined;
       const workflowCache = this.cache;
 
       return {
         name: agentName,
-        ask: async <T = string>(prompt: string, options?: AskOptions): Promise<T> => {
+        ask: async <T = string>(
+          prompt: string,
+          options?: AskOptions
+        ): Promise<T> => {
           if (activeRunState.cancelled) {
             throw new Error("Workflow cancelled by user");
           }
 
+          const currentPhase = ensureActivePhase();
+          const workerId = `${status.phases.length}:${agentName}`;
+
           const cached = workflowCache.getCachedStep(agentName, prompt);
           if (cached !== null) {
             status.cachedStepsCount++;
-            updateStatus();
-            return cached as T;
+            upsertWorker(currentPhase, {
+              id: workerId,
+              name: agentName,
+              model: provider,
+              status: "cached",
+              duration: "0t (cached)",
+              worktree: branchName,
+              outputSnippet: summarizeSnippet(cached.value),
+            });
+            return cached.value as T;
           }
 
           status.liveStepsCount++;
-          updateStatus();
+          upsertWorker(currentPhase, {
+            id: workerId,
+            name: agentName,
+            model: provider,
+            status: "running",
+            duration: "running",
+            worktree: branchName,
+            outputSnippet: summarizeSnippet(prompt, 90),
+          });
 
+          const startedMs = Date.now();
           return await limiter.run(async () => {
             if (activeRunState.cancelled) {
               throw new Error("Workflow cancelled by user");
@@ -181,23 +401,32 @@ export class WorkflowRunner {
             let handle = agentHandles.get(agentName);
 
             if (!handle) {
-              const NO_SUBAGENT_PROMPT =
-                "\n\n[WORKFLOW CONSTRAINT] You are a workflow subagent. " +
-                "You MUST NOT create or invoke further subagents under any circumstances. " +
-                "Complete all tasks directly using only your own tools and capabilities.";
+              const systemPrompt = [config.system, SUBAGENT_NO_RECURSION_PROMPT]
+                .filter(Boolean)
+                .join("\n\n");
               handle = await paseo.agents.create({
                 config: {
-                  provider: provider === "default" ? "codex/gpt-5.4" : provider,
-                  systemPrompt: (config.system ?? "") + NO_SUBAGENT_PROMPT,
+                  provider,
+                  systemPrompt,
                 },
                 cwd: input.cwd,
                 parent: input.parentAgentId,
                 title: `[WF] ${agentName}`,
                 prompt,
-                worktree:
-                  config.isolation === "worktree"
-                    ? { mode: "branch-off", newBranch: `wf-${runId}-${agentName}` }
-                    : undefined,
+                labels: {
+                  [WORKFLOW_ROLE_LABEL]: WORKFLOW_SUBAGENT_ROLE,
+                  "paseo-dynamic-workflows/run-id": runId,
+                },
+                metadata: {
+                  "paseo-dynamic-workflows": {
+                    isSubagent: true,
+                    runId,
+                    agentName,
+                  },
+                },
+                worktree: branchName
+                  ? { mode: "branch-off", newBranch: branchName }
+                  : undefined,
               });
               agentHandles.set(agentName, handle);
             } else {
@@ -206,7 +435,7 @@ export class WorkflowRunner {
 
             const timeoutMs = options?.timeoutMs || 600_000;
             const retries = options?.retries ?? 0;
-            let lastErr: any = null;
+            let lastErr: unknown = null;
 
             for (let attempt = 0; attempt <= retries; attempt++) {
               if (activeRunState.cancelled) {
@@ -229,10 +458,32 @@ export class WorkflowRunner {
                 const parsed = parseResponse<T>(lastMessage);
 
                 workflowCache.saveStep(runId, agentName, prompt, parsed, provider);
+                upsertWorker(currentPhase, {
+                  id: workerId,
+                  name: agentName,
+                  model: provider,
+                  status: "completed",
+                  duration: formatDuration(Date.now() - startedMs),
+                  worktree: branchName,
+                  outputSnippet: summarizeSnippet(parsed),
+                });
                 return parsed;
-              } catch (err: any) {
+              } catch (err: unknown) {
                 lastErr = err;
-                if (attempt === retries) throw err;
+                if (attempt === retries) {
+                  upsertWorker(currentPhase, {
+                    id: workerId,
+                    name: agentName,
+                    model: provider,
+                    status: "failed",
+                    duration: formatDuration(Date.now() - startedMs),
+                    worktree: branchName,
+                    outputSnippet: summarizeSnippet(
+                      err instanceof Error ? err.message : String(err)
+                    ),
+                  });
+                  throw err;
+                }
               }
             }
 
@@ -251,6 +502,15 @@ export class WorkflowRunner {
         if (activeRunState.cancelled) {
           throw new Error("Workflow cancelled by user");
         }
+        const currentPhase = ensureActivePhase("Deterministic Gate");
+        const displayCommand = [command, ...args].join(" ");
+        currentPhase.gate = {
+          command: displayCommand,
+          exitCode: 0,
+          status: "running",
+        };
+        persistAndSync();
+
         const cwd = options.cwd ? resolve(input.cwd, options.cwd) : input.cwd;
         try {
           const { stdout, stderr } = await execFileAsync(command, args, {
@@ -259,12 +519,38 @@ export class WorkflowRunner {
             timeout: options.timeoutMs || 120_000,
             maxBuffer: 10 * 1024 * 1024,
           });
-          return { exitCode: 0, stdout: stdout.toString(), stderr: stderr.toString() };
+          const outText = stdout.toString();
+          const errText = stderr.toString();
+          currentPhase.gate = {
+            command: displayCommand,
+            exitCode: 0,
+            status: "passed",
+            output: tailOutput(outText || errText),
+          };
+          persistAndSync();
+          return { exitCode: 0, stdout: outText, stderr: errText };
         } catch (err: any) {
+          const exitCode =
+            typeof err.code === "number"
+              ? err.code
+              : typeof err.status === "number"
+                ? err.status
+                : 1;
+          const outText = err.stdout ? err.stdout.toString() : "";
+          const errText = err.stderr
+            ? err.stderr.toString()
+            : err.message || String(err);
+          currentPhase.gate = {
+            command: displayCommand,
+            exitCode,
+            status: "failed",
+            output: tailOutput(errText || outText),
+          };
+          persistAndSync();
           return {
-            exitCode: err.code ?? (typeof err.status === "number" ? err.status : 1),
-            stdout: err.stdout ? err.stdout.toString() : "",
-            stderr: err.stderr ? err.stderr.toString() : err.message,
+            exitCode,
+            stdout: outText,
+            stderr: errText,
           };
         }
       },
@@ -280,7 +566,9 @@ export class WorkflowRunner {
           for (const entry of entries) {
             const fullPath = join(dir, entry.name);
             const relPath = fullPath.replace(`${root}/`, "");
-            if (entry.name.startsWith(".") || entry.name === "node_modules") continue;
+            if (entry.name.startsWith(".") || entry.name === "node_modules") {
+              continue;
+            }
 
             if (entry.isDirectory()) {
               walk(fullPath);
@@ -333,29 +621,36 @@ export class WorkflowRunner {
         if (!existsSync(outDir)) {
           mkdirSync(outDir, { recursive: true });
         }
-        const filePath = join(outDir, `${runId}-${name}.md`);
+        const fileName = name.endsWith(".md") ? name : `${name}.md`;
+        const filePath = join(outDir, `${runId}-${fileName}`);
         const header = options.title ? `# ${options.title}\n\n` : "";
-        writeFileSync(filePath, header + content, "utf-8");
+        const fullContent = header + content;
+        writeFileSync(filePath, fullContent, "utf-8");
+
+        if (!status.artifacts) status.artifacts = [];
+        status.artifacts.push({
+          id: `${runId}-${name}`,
+          title: fileName,
+          kind: "markdown",
+          size: formatBytes(Buffer.byteLength(fullContent, "utf-8")),
+          path: filePath,
+        });
+        persistAndSync();
         return filePath;
       },
     };
 
-    let scriptSource = input.script || "";
-    if (input.path) {
-      const scriptFile = resolve(input.cwd, input.path);
-      scriptSource = readFileSync(scriptFile, "utf-8");
-    }
-
-    if (!scriptSource.trim()) {
-      status.status = "failed";
-      status.error = "No workflow script or valid path provided.";
-      status.completedAt = Date.now();
-      updateStatus();
-      this.activeRuns.delete(runId);
-      return status;
-    }
-
     try {
+      let scriptSource = input.script || "";
+      if (input.path) {
+        const scriptFile = resolve(input.cwd, input.path);
+        scriptSource = readFileSync(scriptFile, "utf-8");
+      }
+
+      if (!scriptSource.trim()) {
+        throw new Error("No workflow script or valid path provided.");
+      }
+
       const sandbox = {
         agent,
         world,
@@ -367,6 +662,13 @@ export class WorkflowRunner {
         Promise,
         JSON,
         Math,
+        Date,
+        Array,
+        Object,
+        Map,
+        Set,
+        RegExp,
+        Error,
         console,
         Buffer,
         setTimeout,
@@ -374,28 +676,40 @@ export class WorkflowRunner {
       };
 
       const context = vm.createContext(sandbox);
-      const wrappedScript = `(async () => {\n${scriptSource}\n})()`;
-      const result = await vm.runInContext(wrappedScript, context, {
+      const runnableCode = transpileWorkflowScript(scriptSource);
+      const result = await vm.runInContext(runnableCode, context, {
         timeout: 3_600_000,
       });
+
+      const lastPhase = status.phases[status.phases.length - 1];
+      if (lastPhase && lastPhase.status === "running") {
+        const anyFailed =
+          lastPhase.workers?.some((w) => w.status === "failed") ||
+          lastPhase.gate?.status === "failed";
+        lastPhase.status = anyFailed ? "failed" : "completed";
+      }
 
       if (activeRunState.cancelled) {
         status.status = "cancelled";
         status.error = "Workflow cancelled by user";
       } else {
         status.status = "completed";
-        status.result = result;
+        status.result = normalizeVmValue(result);
       }
       status.completedAt = Date.now();
-      updateStatus();
-      await appendTimeline();
+      persistAndSync();
+      await timelineChain;
       return status;
-    } catch (err: any) {
+    } catch (err: unknown) {
+      const lastPhase = status.phases[status.phases.length - 1];
+      if (lastPhase && lastPhase.status === "running") {
+        lastPhase.status = "failed";
+      }
       status.status = activeRunState.cancelled ? "cancelled" : "failed";
-      status.error = err.message || String(err);
+      status.error = err instanceof Error ? err.message : String(err);
       status.completedAt = Date.now();
-      updateStatus();
-      await appendTimeline();
+      persistAndSync();
+      await timelineChain;
       return status;
     } finally {
       this.activeRuns.delete(runId);

@@ -1,12 +1,14 @@
 import { z } from "zod";
 
 export const WorkflowRunInputSchema = z.object({
+  title: z.string().optional(),
   script: z.string().optional(),
   path: z.string().optional(),
   cwd: z.string(),
   workspaceId: z.string().optional(),
   parentAgentId: z.string().optional(),
-  maxConcurrency: z.number().int().positive().default(4),
+  defaultProvider: z.string().optional(),
+  maxConcurrency: z.number().int().positive().optional(),
   subagentModel: z.string().optional(),
 });
 
@@ -27,24 +29,32 @@ export const WorkflowWorkerItemSchema = z.object({
 
 export type WorkflowWorkerItem = z.infer<typeof WorkflowWorkerItemSchema>;
 
+export const WorkflowGateSchema = z.object({
+  command: z.string(),
+  exitCode: z.number(),
+  status: z.enum(["pending", "running", "passed", "failed"]),
+  output: z.string().optional(),
+});
+
+export type WorkflowGate = z.infer<typeof WorkflowGateSchema>;
+
 export const WorkflowPhaseSchema = z.object({
   title: z.string(),
   timestamp: z.number(),
   status: z.enum(["pending", "running", "completed", "failed"]).optional(),
   workers: z.array(WorkflowWorkerItemSchema).optional(),
   rounds: z.number().optional(),
-  gate: z.object({
-    command: z.string(),
-    exitCode: z.number(),
-    status: z.enum(["passed", "failed"]),
-  }).optional(),
+  gate: WorkflowGateSchema.optional(),
 });
+
+export type WorkflowPhase = z.infer<typeof WorkflowPhaseSchema>;
 
 export const WorkflowArtifactItemSchema = z.object({
   id: z.string(),
   title: z.string(),
   kind: z.string(),
   size: z.string().optional(),
+  path: z.string().optional(),
 });
 
 export type WorkflowArtifactItem = z.infer<typeof WorkflowArtifactItemSchema>;
@@ -54,8 +64,12 @@ export const WorkflowReportItemSchema = z.object({
   payload: z.any(),
 });
 
+export type WorkflowReportItem = z.infer<typeof WorkflowReportItemSchema>;
+
 export const WorkflowRunStatusSchema = z.object({
   runId: z.string(),
+  title: z.string().optional(),
+  scriptPath: z.string().optional(),
   status: z.enum(["running", "completed", "failed", "cancelled"]),
   currentPhase: z.string().optional(),
   phases: z.array(WorkflowPhaseSchema),

@@ -1,24 +1,68 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
-import { readFileSync, existsSync, mkdirSync, symlinkSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, mkdirSync, symlinkSync } from "node:fs";
 import { homedir } from "node:os";
+import { join } from "node:path";
 import {
-  runWorkflowRpc,
+  cancelWorkflowRpc,
+  deleteWorkflowRpc,
   getWorkflowStatusRpc,
   listWorkflowsRpc,
-  cancelWorkflowRpc,
   retryAgentRpc,
-  deleteWorkflowRpc,
+  runWorkflowRpc,
 } from "./shared/contracts";
+import {
+  DEFAULT_WORKFLOW_SETTINGS,
+  workflowSettingsDefinition,
+  type WorkflowSettings,
+} from "./shared/settings";
+import { createWorkflowAgentTools } from "./server/agent-tools";
 import { WorkflowCache } from "./server/engine/cache";
 import { WorkflowRunner } from "./server/engine/runner";
+import { applyWorkflowSessionOpen } from "./server/session-hook";
 
 const cache = new WorkflowCache();
 const runner = new WorkflowRunner(cache);
 
 export default function contribute(server: PluginServerContext) {
+  let currentSettings: WorkflowSettings = DEFAULT_WORKFLOW_SETTINGS;
+  const settingsHandle = server.registerSettings(workflowSettingsDefinition);
+
+  const applySettingsState = (
+    state: Awaited<ReturnType<typeof settingsHandle.read>>
+  ) => {
+    if (state.status === "ready") {
+      currentSettings = state.values;
+    }
+  };
+
+  const settingsReady = settingsHandle
+    .read()
+    .then(applySettingsState)
+    .catch(() => {});
+
+  const unsubscribeSettings = settingsHandle.subscribe((state) => {
+    applySettingsState(state);
+  });
+
+  const agentTools = createWorkflowAgentTools(
+    runner,
+    cache,
+    () => currentSettings
+  );
+
   server.handle(runWorkflowRpc, async (input, { paseo }) => {
-    return await runner.run(input, paseo);
+    await settingsReady;
+    return await runner.run(
+      {
+        ...input,
+        maxConcurrency:
+          input.maxConcurrency ?? currentSettings.defaultMaxConcurrency,
+        subagentModel:
+          input.subagentModel ||
+          (currentSettings.defaultSubagentModel.trim() || undefined),
+      },
+      paseo
+    );
   });
 
   server.handle(getWorkflowStatusRpc, async (input) => {
@@ -43,45 +87,37 @@ export default function contribute(server: PluginServerContext) {
     return { success: true };
   });
 
-  const baseDir = typeof import.meta !== "undefined" && import.meta.dirname ? import.meta.dirname : process.cwd();
-  const skillPath = join(baseDir, "skills", "dynamic-workflows", "SKILL.md");
-  let skillContent = "";
-  if (existsSync(skillPath)) {
-    try {
-      skillContent = readFileSync(skillPath, "utf-8");
-    } catch {}
+  const removeSessionHook = server.addHook(
+    "agent.open.before",
+    async ({ request }) => {
+      await settingsReady;
+      return applyWorkflowSessionOpen(request, currentSettings, agentTools);
+    }
+  );
+
+  // Best-effort skill symlink when running directly from a source checkout.
+  try {
+    const baseDir =
+      typeof import.meta !== "undefined" && import.meta.dirname
+        ? import.meta.dirname
+        : process.cwd();
+    const sourceSkillDir = join(baseDir, "skills", "dynamic-workflows");
+    if (existsSync(join(sourceSkillDir, "SKILL.md"))) {
+      const globalSkillsDir = join(homedir(), ".agents", "skills");
+      const targetLink = join(globalSkillsDir, "dynamic-workflows");
+      if (!existsSync(globalSkillsDir)) {
+        mkdirSync(globalSkillsDir, { recursive: true });
+      }
+      if (!existsSync(targetLink)) {
+        symlinkSync(sourceSkillDir, targetLink, "dir");
+      }
+    }
+  } catch {
+    // Bundled plugin installs inject the prompt directly via agent.open.before.
   }
 
-  server.before("agent.create", async ({ request }) => {
-    const isWorkflowAgent = request.config.systemPrompt?.includes("[WORKFLOW CONSTRAINT]");
-
-    // Layer 2 (code-level guard): For workflow subagents (identified by the injected
-    // constraint marker in their systemPrompt), reinforce the no-subagent rule so it
-    // survives any downstream systemPrompt mutation by other before-hooks.
-    if (isWorkflowAgent) {
-      return request;
-    }
-
-    // For non-workflow agents: inject the dynamic-workflow skill capability.
-    if (skillContent) {
-      const injection = `\n\n[SYSTEM INJECTION: DYNAMIC WORKFLOW CAPABILITY]\n${skillContent}`;
-      request.config.systemPrompt = (request.config.systemPrompt || "") + injection;
-    }
-    return request;
-  });
-
-  try {
-    const globalSkillsDir = join(homedir(), ".agents", "skills");
-    const targetLink = join(globalSkillsDir, "dynamic-workflows");
-    const sourceSkillDir = join(baseDir, "skills", "dynamic-workflows");
-
-    if (!existsSync(globalSkillsDir)) {
-      mkdirSync(globalSkillsDir, { recursive: true });
-    }
-    if (!existsSync(targetLink) && existsSync(sourceSkillDir)) {
-      symlinkSync(sourceSkillDir, targetLink, "dir");
-    }
-  } catch {}
-
-  return () => {};
+  return () => {
+    removeSessionHook();
+    void unsubscribeSettings();
+  };
 }

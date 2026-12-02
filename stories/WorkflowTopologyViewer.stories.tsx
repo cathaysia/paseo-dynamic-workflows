@@ -1,6 +1,6 @@
 import type { Meta, StoryObj } from "@storybook/react";
+import { paseoDarkTheme, paseoLightTheme } from "../.storybook/preview";
 import { WorkflowTopologyViewer } from "../client/workflow-panel";
-import { mockPaseoTheme } from "../.storybook/preview";
 import type { WorkflowRunStatus } from "../shared/types";
 
 const meta: Meta<typeof WorkflowTopologyViewer> = {
@@ -14,13 +14,15 @@ type Story = StoryObj<typeof WorkflowTopologyViewer>;
 const mockRuns: WorkflowRunStatus[] = [
   {
     runId: "dwf-fanout-security-scan",
+    title: "Fan-Out Security Scan",
+    scriptPath: ".paseo/workflows/security-scan.ts",
     status: "running",
-    startedAt: Date.now() - 72000,
+    startedAt: Date.now() - 72_000,
     currentPhase: "Parallel Implementation & Audit",
     phases: [
       {
         title: "Discovery & Topology Planning",
-        timestamp: Date.now() - 65000,
+        timestamp: Date.now() - 65_000,
         status: "completed",
         workers: [
           {
@@ -29,15 +31,14 @@ const mockRuns: WorkflowRunStatus[] = [
             model: "claude-3-7-sonnet",
             status: "completed",
             duration: "1.2s",
-            avatarColor: "#8b5cf6",
-            tasksCount: 2,
-            outputSnippet: "Discovered 12 TypeScript source modules & sliced dependency graph",
+            outputSnippet:
+              "Discovered 12 TypeScript source modules & sliced dependency graph",
           },
         ],
       },
       {
         title: "Parallel Implementation & Audit",
-        timestamp: Date.now() - 30000,
+        timestamp: Date.now() - 30_000,
         status: "running",
         workers: [
           {
@@ -46,10 +47,8 @@ const mockRuns: WorkflowRunStatus[] = [
             model: "claude-3-7-sonnet",
             status: "completed",
             duration: "1.4s",
-            avatarColor: "#a855f7",
             dependsOn: ["planner"],
-            tasksCount: 4,
-            outputSnippet: "Weak secret entropy in HMAC key generation",
+            outputSnippet: "Key derivation checked (argon2id with salt 32B)",
             worktree: "branch-crypto",
           },
           {
@@ -58,10 +57,8 @@ const mockRuns: WorkflowRunStatus[] = [
             model: "codex/gpt-5.4",
             status: "cached",
             duration: "0t (cached)",
-            avatarColor: "#3b82f6",
             dependsOn: ["planner"],
-            tasksCount: 3,
-            outputSnippet: "Safe parameterized input verified",
+            outputSnippet: "Parameterized queries verified in ORM layer",
             worktree: "branch-sql",
           },
           {
@@ -69,10 +66,8 @@ const mockRuns: WorkflowRunStatus[] = [
             name: "auditor-cors.ts",
             model: "codex/gpt-5.4",
             status: "running",
-            duration: "running",
-            avatarColor: "#06b6d4",
+            duration: "3.8s",
             dependsOn: ["planner"],
-            tasksCount: 2,
             outputSnippet: "Auditing wildcard CORS origins on /api/*",
             worktree: "branch-cors",
           },
@@ -82,9 +77,7 @@ const mockRuns: WorkflowRunStatus[] = [
             model: "o3-mini",
             status: "cached",
             duration: "0t (cached)",
-            avatarColor: "#10b981",
             dependsOn: ["planner"],
-            tasksCount: 5,
             outputSnippet: "JWT token expiry check verified",
             worktree: "branch-auth",
           },
@@ -92,7 +85,7 @@ const mockRuns: WorkflowRunStatus[] = [
       },
       {
         title: "Cross-Review & Consensus",
-        timestamp: Date.now() - 15000,
+        timestamp: Date.now() - 15_000,
         status: "running",
         rounds: 2,
         workers: [
@@ -101,10 +94,8 @@ const mockRuns: WorkflowRunStatus[] = [
             name: "reviewer-audit",
             model: "o3-mini",
             status: "running",
-            duration: "running",
-            avatarColor: "#f59e0b",
-            dependsOn: ["worker-crypto", "worker-sql"],
-            tasksCount: 2,
+            duration: "2.1s",
+            dependsOn: ["auditor-crypto.ts", "auditor-sql.ts"],
             outputSnippet: "Validating HMAC finding and query sanitization",
           },
           {
@@ -113,60 +104,74 @@ const mockRuns: WorkflowRunStatus[] = [
             model: "claude-3-7-sonnet",
             status: "completed",
             duration: "0.9s",
-            avatarColor: "#ec4899",
-            dependsOn: ["worker-crypto", "worker-cors"],
-            tasksCount: 1,
-            outputSnippet: "Successfully reproduced exploit in sandbox",
+            dependsOn: ["auditor-crypto.ts"],
+            outputSnippet: "No blind injection vector reproduced in sandbox",
           },
         ],
       },
       {
         title: "Deterministic Validation Gate",
-        timestamp: Date.now() - 5000,
+        timestamp: Date.now() - 5_000,
         status: "pending",
-        workers: [
-          {
-            id: "gate-verifier",
-            name: "gate-verifier",
-            model: "world.run",
-            status: "pending",
-            duration: "pending",
-            avatarColor: "#10b981",
-            dependsOn: ["reviewer", "confirmer"],
-            tasksCount: 1,
-            outputSnippet: "Waiting for review consensus before executing gate test",
-          },
-        ],
+        workers: [],
         gate: {
-          command: "pnpm test",
+          command: "pnpm audit --prod && pnpm test",
           exitCode: 0,
-          status: "passed",
+          status: "pending",
+          output:
+            "[paseo-gate] Gate trigger armed for completion of auditor-cors.ts...",
         },
       },
     ],
     reports: [
-      { timestamp: Date.now() - 25000, payload: { worker: "auditor-crypto.ts", target: "src/jwt.ts", finding: "Weak secret entropy in HMAC key" } },
-      { timestamp: Date.now() - 20000, payload: { worker: "auditor-sql.ts", target: "src/query.ts", finding: "Safe parameterized input" } },
-      { timestamp: Date.now() - 15000, payload: { worker: "auditor-cors.ts", target: "src/server.ts", finding: "Wildcard origin warning on /api/*" } },
-      { timestamp: Date.now() - 8000, payload: { cacheEngine: "sqlite", hitRatio: "75%", tokensSaved: 14200 } },
+      {
+        timestamp: Date.now() - 25_000,
+        payload: {
+          worker: "auditor-crypto.ts",
+          target: "src/jwt.ts",
+          finding: "Weak secret entropy in HMAC key",
+        },
+      },
+      {
+        timestamp: Date.now() - 8_000,
+        payload: {
+          cacheEngine: "sqlite",
+          hitRatio: "67%",
+          tokensSaved: 14200,
+        },
+      },
     ],
     cachedStepsCount: 8,
     liveStepsCount: 4,
     artifacts: [
-      { id: "art-audit", title: "security-audit-report.md", kind: "markdown", size: "14.2 KB" },
-      { id: "art-sarif", title: "vulnerabilities.sarif.json", kind: "json", size: "8.1 KB" },
+      {
+        id: "art-audit",
+        title: "security-audit-report.md",
+        kind: "markdown",
+        size: "14.2 KB",
+        path: ".paseo/artifacts/dwf-fanout-security-scan-security-audit-report.md",
+      },
+      {
+        id: "art-sarif",
+        title: "vulnerabilities.sarif.json",
+        kind: "json",
+        size: "8.1 KB",
+        path: ".paseo/artifacts/dwf-fanout-security-scan-vulnerabilities.sarif.json",
+      },
     ],
   },
   {
     runId: "dwf-planner-reviewer-debate",
+    title: "Architecture Consensus Loop",
+    scriptPath: ".paseo/workflows/arch-debate.ts",
     status: "completed",
-    startedAt: Date.now() - 210000,
-    completedAt: Date.now() - 15000,
+    startedAt: Date.now() - 210_000,
+    completedAt: Date.now() - 15_000,
     currentPhase: "Gate Approval: Consensus Reached",
     phases: [
       {
         title: "Architecture Proposal by Planner",
-        timestamp: Date.now() - 180000,
+        timestamp: Date.now() - 180_000,
         status: "completed",
         workers: [
           {
@@ -175,15 +180,13 @@ const mockRuns: WorkflowRunStatus[] = [
             model: "claude-3-7-sonnet",
             status: "completed",
             duration: "3.2s",
-            avatarColor: "#a855f7",
-            tasksCount: 2,
             outputSnippet: "Drafted database rollback protocol",
           },
         ],
       },
       {
         title: "Critique & Edge Cases by Reviewer",
-        timestamp: Date.now() - 120000,
+        timestamp: Date.now() - 120_000,
         status: "completed",
         workers: [
           {
@@ -192,16 +195,14 @@ const mockRuns: WorkflowRunStatus[] = [
             model: "o3-mini",
             status: "completed",
             duration: "2.8s",
-            avatarColor: "#10b981",
             dependsOn: ["architect-planner"],
-            tasksCount: 3,
             outputSnippet: "Identified race condition on concurrent write",
           },
         ],
       },
       {
         title: "Consensus Convergence Loop",
-        timestamp: Date.now() - 60000,
+        timestamp: Date.now() - 60_000,
         status: "completed",
         rounds: 2,
         workers: [
@@ -211,10 +212,9 @@ const mockRuns: WorkflowRunStatus[] = [
             model: "claude-3-7-sonnet",
             status: "cached",
             duration: "0t (cached)",
-            avatarColor: "#a855f7",
             dependsOn: ["system-reviewer"],
-            tasksCount: 1,
-            outputSnippet: "Integrated retry mechanism with exponential backoff",
+            outputSnippet:
+              "Integrated retry mechanism with exponential backoff",
           },
           {
             id: "reviewer-approve",
@@ -222,62 +222,57 @@ const mockRuns: WorkflowRunStatus[] = [
             model: "o3-mini",
             status: "completed",
             duration: "1.9s",
-            avatarColor: "#10b981",
             dependsOn: ["planner-amend"],
-            tasksCount: 1,
             outputSnippet: "Review score 9/10: Consensus reached",
           },
         ],
       },
       {
         title: "Gate Approval: Consensus Reached",
-        timestamp: Date.now() - 15000,
+        timestamp: Date.now() - 15_000,
         status: "completed",
-        workers: [
-          {
-            id: "gate-eval",
-            name: "gate-eval",
-            model: "world.run",
-            status: "completed",
-            duration: "0.2s",
-            avatarColor: "#10b981",
-            dependsOn: ["reviewer-approve"],
-            tasksCount: 1,
-            outputSnippet: "node ./scripts/check-consensus.js passed",
-          },
-        ],
+        workers: [],
         gate: {
           command: "node ./scripts/check-consensus.js",
           exitCode: 0,
           status: "passed",
+          output: "Consensus schema valid. All 12 invariants passed.",
         },
       },
     ],
     reports: [
-      { timestamp: Date.now() - 110000, payload: { round: 1, reviewerScore: 6, feedback: "Missing rollback handling in sqlite tx" } },
-      { timestamp: Date.now() - 50000, payload: { round: 2, reviewerScore: 9, feedback: "Rollback transaction logic verified" } },
-      { timestamp: Date.now() - 15000, payload: { gate: "consensus", approved: true } },
+      {
+        timestamp: Date.now() - 110_000,
+        payload: { round: 1, reviewerScore: 6, approved: false },
+      },
+      {
+        timestamp: Date.now() - 15_000,
+        payload: { round: 2, reviewerScore: 9, approved: true },
+      },
     ],
     cachedStepsCount: 16,
     liveStepsCount: 2,
-    result: {
-      status: "approved",
-      rounds: 2,
-    },
     artifacts: [
-      { id: "art-spec", title: "system-architecture-spec.md", kind: "markdown", size: "22.6 KB" },
+      {
+        id: "art-spec",
+        title: "system-architecture-spec.md",
+        kind: "markdown",
+        size: "22.6 KB",
+      },
     ],
   },
   {
     runId: "dwf-cargo-test-verify",
+    title: "Rust Compiler Gate Repair",
+    scriptPath: ".paseo/workflows/cargo-repair.ts",
     status: "failed",
-    startedAt: Date.now() - 250000,
-    completedAt: Date.now() - 100000,
+    startedAt: Date.now() - 250_000,
+    completedAt: Date.now() - 100_000,
     currentPhase: "Deterministic Gate Check",
     phases: [
       {
         title: "Generate Rust FFI Bindings",
-        timestamp: Date.now() - 240000,
+        timestamp: Date.now() - 240_000,
         status: "completed",
         workers: [
           {
@@ -286,15 +281,13 @@ const mockRuns: WorkflowRunStatus[] = [
             model: "codex/gpt-5.4",
             status: "completed",
             duration: "2.5s",
-            avatarColor: "#3b82f6",
-            tasksCount: 2,
             outputSnippet: "FFI bindings generated successfully",
           },
         ],
       },
       {
-        title: "Apply Lifetime annotations",
-        timestamp: Date.now() - 180000,
+        title: "Apply Lifetime Annotations",
+        timestamp: Date.now() - 180_000,
         status: "completed",
         workers: [
           {
@@ -303,75 +296,100 @@ const mockRuns: WorkflowRunStatus[] = [
             model: "codex/gpt-5.4",
             status: "completed",
             duration: "4.1s",
-            avatarColor: "#3b82f6",
             dependsOn: ["bindgen-agent"],
-            tasksCount: 4,
             outputSnippet: "Added 'a lifetime to borrow references",
           },
         ],
       },
       {
         title: "Deterministic Gate Check",
-        timestamp: Date.now() - 120000,
+        timestamp: Date.now() - 120_000,
         status: "failed",
         rounds: 3,
-        workers: [
-          {
-            id: "cargo-gate",
-            name: "cargo-gate",
-            model: "world.run",
-            status: "failed",
-            duration: "1.2s",
-            avatarColor: "#f43f5e",
-            dependsOn: ["rust-lifetime-coder"],
-            tasksCount: 1,
-            outputSnippet: "cargo test --workspace exited with code 101",
-          },
-        ],
+        workers: [],
         gate: {
           command: "cargo test --workspace",
           exitCode: 101,
           status: "failed",
+          output:
+            "error[E0502]: cannot borrow `conn` as mutable because it is also borrowed as immutable\n  --> crates/core/src/db.rs:84:13",
         },
       },
     ],
     reports: [
-      { timestamp: Date.now() - 120000, payload: { attempt: 3, exitCode: 101, error: "E0502: cannot borrow *self as mutable" } },
+      {
+        timestamp: Date.now() - 120_000,
+        payload: {
+          attempt: 3,
+          exitCode: 101,
+          error: "E0502: cannot borrow *self as mutable",
+        },
+      },
     ],
     cachedStepsCount: 2,
     liveStepsCount: 3,
-    error: "Deterministic gate rejected after 3 rounds: cargo test --workspace exited with code 101: borrow checker error E0502",
+    error:
+      "Deterministic gate rejected after 3 rounds: cargo test --workspace exited with code 101: borrow checker error E0502",
   },
 ];
 
+const noopHandlers = {
+  onRefresh: () => console.log("[Story] refresh"),
+  onOpenSettings: () => console.log("[Story] open settings"),
+  onLaunchWorkflow: async (input: unknown) =>
+    console.log("[Story] launch", input),
+  onCancelRun: async (id: string) => console.log("[Story] cancel", id),
+  onRetryAgent: async (id: string, agent: string) =>
+    console.log("[Story] retry", id, agent),
+  onDeleteRun: async (id: string) => console.log("[Story] delete", id),
+};
+
 export const ActiveParallelWorkflow: Story = {
   args: {
-    theme: mockPaseoTheme as any,
+    theme: paseoDarkTheme,
+    workspaceLabel: "paseo-core / feat/ts-v5-migration",
     runs: mockRuns,
     selectedRunId: "dwf-fanout-security-scan",
+    ...noopHandlers,
+  },
+};
+
+export const ActiveParallelWorkflowLight: Story = {
+  args: {
+    theme: paseoLightTheme,
+    workspaceLabel: "paseo-core / feat/ts-v5-migration",
+    runs: mockRuns,
+    selectedRunId: "dwf-fanout-security-scan",
+    ...noopHandlers,
   },
 };
 
 export const CompletedFullPipeline: Story = {
   args: {
-    theme: mockPaseoTheme as any,
+    theme: paseoDarkTheme,
+    workspaceLabel: "paseo-core",
     runs: mockRuns,
     selectedRunId: "dwf-planner-reviewer-debate",
+    ...noopHandlers,
   },
 };
 
 export const FailedGateCheck: Story = {
   args: {
-    theme: mockPaseoTheme as any,
+    theme: paseoDarkTheme,
+    workspaceLabel: "paseo-core",
     runs: mockRuns,
     selectedRunId: "dwf-cargo-test-verify",
+    ...noopHandlers,
   },
 };
 
 export const EmptyState: Story = {
   args: {
-    theme: mockPaseoTheme as any,
+    theme: paseoDarkTheme,
+    workspaceLabel: "paseo-core",
     runs: [],
     selectedRunId: null,
+    ...noopHandlers,
   },
 };

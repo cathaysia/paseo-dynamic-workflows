@@ -2,6 +2,7 @@
   "name": "paseo-dynamic-workflows",
   "private": true,
   "version": "0.1.0",
+  "type": "module",
   "packageManager": "pnpm@12.3.4",
   "engines": {
     "node": ">=22.0.0"
@@ -21,15 +22,17 @@
   ],
   "scripts": {
     "typecheck": "tsc --noEmit",
+    "test": "node --test tests/*.test.ts",
     "storybook": "storybook dev -p 6006",
     "build-storybook": "storybook build"
   },
   "devDependencies": {
-    "@getpaseo/plugin": "0.12.0",
+    "@getpaseo/client": "0.18.1",
+    "@getpaseo/plugin": "0.18.1",
     "@storybook/react": "^10.6.2",
     "@storybook/react-vite": "^10.6.2",
     "@tanstack/react-query": "^5.90.11",
-    "@types/node": "^26.6.5",
+    "@types/node": "^22.10.0",
     "@types/react": "~19.2.0",
     "@vitejs/plugin-react": "^6.1.2",
     "react": "19.1.0",
@@ -40,8 +43,5 @@
     "typescript": "^5.9.3",
     "vite": "^8.3.4",
     "zod": "^4.4.3"
-  },
-  "dependencies": {
-    "@getpaseo/client": "^0.12.0"
   }
 }

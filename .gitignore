@@ -5,3 +5,4 @@ storybook-static/
 *.local.*
 .paseo/workflows/
 .paseo/artifacts/
+.stitch/

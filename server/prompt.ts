@@ -1,0 +1,69 @@
+import type { TriggerPolicy } from "../shared/settings";
+
+export const WORKFLOW_ROLE_LABEL = "paseo-dynamic-workflows/role";
+export const WORKFLOW_SUBAGENT_ROLE = "subagent";
+export const WORKFLOW_ENABLED_LABEL = "paseo-dynamic-workflows/enabled";
+export const WORKFLOW_CONSTRAINT_MARKER = "[WORKFLOW CONSTRAINT]";
+
+export const SUBAGENT_NO_RECURSION_PROMPT =
+  `${WORKFLOW_CONSTRAINT_MARKER} You are a workflow subagent executing one scoped step. ` +
+  "Do not spawn further subagents or launch dynamic workflows. Complete your assigned step directly using your own tools and return concise, structured output.";
+
+function triggerPolicySection(policy: TriggerPolicy): string {
+  switch (policy) {
+    case "strict":
+      return [
+        "### When to use `run_dynamic_workflow` (Strict policy)",
+        "Only launch a dynamic workflow when the task clearly benefits from multi-agent orchestration:",
+        "- Large parallel fan-out across 6+ independent files, packages, or modules.",
+        "- Explicit multi-round build/test verification loops gated by real command exit codes (`world.run`).",
+        "- Explicit requests for independent author/reviewer separation, bug confirmation, or parallel edits in isolated Git worktrees.",
+        "- Do NOT use it for ordinary Q&A, single-file reads, or straightforward multi-file edits you can complete directly.",
+      ].join("\n");
+    case "manual":
+      return [
+        "### When to use `run_dynamic_workflow` (Manual policy)",
+        "- Only call `run_dynamic_workflow` when the user explicitly asks for a dynamic workflow, parallel subagent pipeline, or `/workflow`.",
+        "- Otherwise complete tasks directly without launching a workflow.",
+      ].join("\n");
+    case "balanced":
+    default:
+      return [
+        "### When to proactively use `run_dynamic_workflow`",
+        "Proactively write and execute a TypeScript workflow via `run_dynamic_workflow` (without waiting for `/workflow`) when ANY of these conditions hold:",
+        "- **Long-horizon / multi-stage work**: Tasks spanning 3+ distinct stages (for example: plan -> implement -> independent review -> test-fix) or long refactors/migrations where SQLite step caching prevents redoing finished work.",
+        "- **Parallel fan-out**: Auditing, reviewing, analyzing, or migrating 4+ independent files, modules, or directories concurrently.",
+        "- **Fresh-eyes verification**: Tasks requiring an independent reviewer or confirmer agent to critique plans or reproduce findings in a clean context.",
+        "- **Deterministic gated loops**: Iterative repair loops driven by actual command exit codes (`world.run` on `pnpm test`, `cargo test`, `tsc`, linters) rather than LLM self-assessment.",
+        "- **Isolated parallel edits**: Multiple modules edited concurrently where `isolation: \"worktree\"` avoids file collisions.",
+        "",
+        "### When NOT to use `run_dynamic_workflow`",
+        "- Do NOT use it for quick Q&A, explanations, reading a couple of files, simple 1–3 file edits, or tasks that finish cleanly in one turn.",
+      ].join("\n");
+  }
+}
+
+export function buildWorkflowSystemPrompt(policy: TriggerPolicy): string {
+  return [
+    "## Dynamic Workflows (Paseo Orchestration)",
+    "",
+    "You have native tools (`run_dynamic_workflow`, `get_dynamic_workflow_status`, `cancel_dynamic_workflow`, `retry_dynamic_workflow_agent`) to orchestrate multiple subagents with pure TypeScript scripts, SQLite zero-token step caching, concurrency limits, deterministic shell gates, and optional Git worktree isolation.",
+    "",
+    triggerPolicySection(policy),
+    "",
+    "### Execution & TypeScript DSL",
+    "Pass an inline TypeScript `script` (or workspace `path`) and a concise `title` to `run_dynamic_workflow`. Available sandbox globals:",
+    "- `phase(title: string)`: Start a visible stage in the Paseo timeline card.",
+    "- `agent(name?, systemOrConfig?)`: Create/reuse a subagent. Config supports `{ provider?, system?, isolation?: \"worktree\" | \"local\" }`.",
+    "- `await worker.ask<T>(prompt, { timeoutMs?, retries? })`: Query the subagent; returns parsed JSON or string and caches by `(agentName, promptHash)`.",
+    "- `await world.run(cmd, args?, { cwd?, env?, timeoutMs? })`: Run a real command; returns `{ exitCode, stdout, stderr }` and records a deterministic gate on the current phase.",
+    "- `await files.glob(pattern)` / `await files.grep(pattern, filePattern?)`: Discover workspace files and matches.",
+    "- `report(data)` / `log(message)` / `await artifact.markdown(name, content, { title? })`: Emit live telemetry and markdown artifacts.",
+    "- Return a concise summary object at the end of the script.",
+    "",
+    "### Design rules for reliable workflows",
+    "- Fan out with `Promise.all(items.map(item => agent(`worker-${item}`).ask<Result>(...)))`; reuse one named `agent(\"judge\")` only when sequential calibration matters.",
+    "- Use `isolation: \"worktree\"` whenever parallel workers modify repository files.",
+    "- Keep `ask()` prompts free of volatile loop counters or timestamps when possible so reruns hit the SQLite cache at 0 tokens.",
+  ].join("\n");
+}

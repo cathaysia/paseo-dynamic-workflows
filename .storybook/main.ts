@@ -1,4 +1,5 @@
 import type { StorybookConfig } from "@storybook/react-vite";
+import { resolve } from "node:path";
 
 const config: StorybookConfig = {
   stories: ["../stories/**/*.stories.@(js|jsx|mjs|ts|tsx)"],
@@ -11,6 +12,10 @@ const config: StorybookConfig = {
     config.resolve.alias = {
       ...(Array.isArray(config.resolve.alias) ? {} : config.resolve.alias),
       "react-native": "react-native-web",
+      "@getpaseo/plugin/client/ui": resolve(
+        import.meta.dirname,
+        "./paseo-ui-mock.tsx"
+      ),
     };
     return config;
   },

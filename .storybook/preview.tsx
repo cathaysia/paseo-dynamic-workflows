@@ -1,42 +1,92 @@
-import type { Preview } from "@storybook/react-vite";
+import type { PluginTheme } from "@getpaseo/plugin";
 import { PluginRpcProvider } from "@getpaseo/plugin/client/host";
+import type { Preview } from "@storybook/react-vite";
 
-export const mockPaseoTheme = {
+/** Official Paseo default dark theme (subtle teal-green charcoal + forest emerald). */
+export const paseoDarkTheme: PluginTheme = {
   colors: {
-    surface0: "#0d0e15",
-    surface1: "#13141f",
-    surface2: "#1a1b2b",
-    border: "#25273c",
-    foreground: "#e2e8f0",
-    foregroundMuted: "#8b949e",
-    accent: "#38bdf8",
-    accentForeground: "#0d0e15",
-    statusSuccess: "#10b981",
-    statusWarning: "#f59e0b",
-    statusDanger: "#f43f5e",
+    surface0: "#181B1A",
+    surface1: "#1E2120",
+    surface2: "#272A29",
+    border: "#252B2A",
+    foreground: "#FAFAFA",
+    foregroundMuted: "#A1A5A4",
+    accent: "#20744A",
+    accentForeground: "#FFFFFF",
+    statusSuccess: "#6CB17B",
+    statusWarning: "#C09664",
+    statusDanger: "#D8847B",
   },
 };
 
+/** Official Paseo default light theme. */
+export const paseoLightTheme: PluginTheme = {
+  colors: {
+    surface0: "#FFFFFF",
+    surface1: "#FAFAFA",
+    surface2: "#F4F4F5",
+    border: "#E4E4E7",
+    foreground: "#1A1A1E",
+    foregroundMuted: "#71717A",
+    accent: "#20744A",
+    accentForeground: "#FFFFFF",
+    statusSuccess: "#3E704A",
+    statusWarning: "#7B5D39",
+    statusDanger: "#9D433B",
+  },
+};
+
+/** Backwards-compatible export alias. */
+export const mockPaseoTheme = paseoDarkTheme;
+
 const preview: Preview = {
   decorators: [
-    (Story) => (
-      <PluginRpcProvider
-        invoke={async (method: string, input: unknown) => {
-          console.log("[Storybook Mock RPC]", method, input);
-          return { success: true };
-        }}
-      >
-        <Story />
-      </PluginRpcProvider>
-    ),
+    (Story, context) => {
+      const theme = (context.args as any)?.theme ?? paseoDarkTheme;
+      const bg = theme?.colors?.surface0 ?? "#181B1A";
+      return (
+        <PluginRpcProvider
+          invoke={async (method: string, input: unknown) => {
+            console.log("[Storybook Mock RPC]", method, input);
+            return { success: true };
+          }}
+          subscribe={() => {
+            const release = () => {};
+            return Object.assign(release, {
+              ready: Promise.resolve(),
+              release: async () => {},
+            });
+          }}
+        >
+          <div
+            style={{
+              minHeight: "100vh",
+              backgroundColor: bg,
+              color: theme?.colors?.foreground ?? "#FAFAFA",
+              padding: context.title.startsWith("Timeline/") ? 24 : 0,
+            }}
+          >
+            <div
+              style={
+                context.title.startsWith("Timeline/")
+                  ? { maxWidth: 820, margin: "0 auto" }
+                  : { height: "100vh", display: "flex", flexDirection: "column" }
+              }
+            >
+              <Story />
+            </div>
+          </div>
+        </PluginRpcProvider>
+      );
+    },
   ],
   parameters: {
     layout: "fullscreen",
     backgrounds: {
       default: "paseo-dark",
       values: [
-        { name: "paseo-dark", value: "#0d0e15" },
-        { name: "light", value: "#ffffff" },
+        { name: "paseo-dark", value: "#181B1A" },
+        { name: "paseo-light", value: "#FFFFFF" },
       ],
     },
   },

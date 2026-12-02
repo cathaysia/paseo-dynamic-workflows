@@ -1,6 +1,6 @@
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
-import { WorkflowRunInputSchema, WorkflowRunStatusSchema } from "./types";
+import { WorkflowRunInputSchema, WorkflowRunStatusSchema } from "./types.ts";
 
 export const runWorkflowRpc = defineRpc({
   name: "workflow.run",
