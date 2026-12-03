@@ -9,6 +9,8 @@ import {
   listWorkflowsRpc,
   retryAgentRpc,
   runWorkflowRpc,
+  watchAgentWorkflowsSub,
+  watchWorkflowSummariesSub,
 } from "./shared/contracts";
 import {
   DEFAULT_WORKFLOW_SETTINGS,
@@ -19,6 +21,10 @@ import { createWorkflowAgentTools } from "./server/agent-tools";
 import { WorkflowCache } from "./server/engine/cache";
 import { WorkflowRunner } from "./server/engine/runner";
 import { applyWorkflowSessionOpen } from "./server/session-hook";
+import {
+  createAgentWorkflowsSubscriptionHandler,
+  createWorkflowSummariesSubscriptionHandler,
+} from "./server/watchers";
 
 const cache = new WorkflowCache();
 const runner = new WorkflowRunner(cache);
@@ -86,6 +92,16 @@ export default function contribute(server: PluginServerContext) {
     cache.deleteRun(input.runId);
     return { success: true };
   });
+
+  server.handle(
+    watchWorkflowSummariesSub,
+    createWorkflowSummariesSubscriptionHandler(cache)
+  );
+
+  server.handle(
+    watchAgentWorkflowsSub,
+    createAgentWorkflowsSubscriptionHandler(cache)
+  );
 
   const removeSessionHook = server.addHook(
     "agent.open.before",

@@ -234,6 +234,8 @@ export class WorkflowRunner {
       runId,
       title: deriveTitle(input),
       scriptPath: input.path?.trim() || undefined,
+      workspaceId: input.workspaceId?.trim() || undefined,
+      parentAgentId: input.parentAgentId?.trim() || undefined,
       status: "running",
       phases: [],
       reports: [],

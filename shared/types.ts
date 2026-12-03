@@ -70,6 +70,8 @@ export const WorkflowRunStatusSchema = z.object({
   runId: z.string(),
   title: z.string().optional(),
   scriptPath: z.string().optional(),
+  workspaceId: z.string().optional(),
+  parentAgentId: z.string().optional(),
   status: z.enum(["running", "completed", "failed", "cancelled"]),
   currentPhase: z.string().optional(),
   phases: z.array(WorkflowPhaseSchema),
@@ -84,3 +86,35 @@ export const WorkflowRunStatusSchema = z.object({
 });
 
 export type WorkflowRunStatus = z.infer<typeof WorkflowRunStatusSchema>;
+
+export const AgentWorkflowSummarySchema = z.object({
+  agentId: z.string(),
+  workspaceId: z.string(),
+  totalRuns: z.number().int().nonnegative(),
+  runningRuns: z.number().int().nonnegative(),
+  completedRuns: z.number().int().nonnegative(),
+  failedRuns: z.number().int().nonnegative(),
+  activeRunId: z.string().nullable(),
+  activeRunTitle: z.string().nullable(),
+  activePhase: z.string().nullable(),
+  latestRunStatus: z
+    .enum(["running", "completed", "failed", "cancelled"])
+    .nullable(),
+});
+
+export type AgentWorkflowSummary = z.infer<typeof AgentWorkflowSummarySchema>;
+
+export const WorkflowSummariesEventSchema = z.object({
+  agents: z.array(AgentWorkflowSummarySchema),
+});
+
+export type WorkflowSummariesEvent = z.infer<
+  typeof WorkflowSummariesEventSchema
+>;
+
+export const AgentWorkflowsEventSchema = z.object({
+  agentId: z.string(),
+  runs: z.array(WorkflowRunStatusSchema),
+});
+
+export type AgentWorkflowsEvent = z.infer<typeof AgentWorkflowsEventSchema>;

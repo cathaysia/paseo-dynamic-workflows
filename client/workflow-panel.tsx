@@ -1610,11 +1610,25 @@ export function ConnectedWorkflowInspector({
     onSettled: () => void invalidate(),
   });
 
+  const runs = runsQuery.data ?? [];
+  const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
+  const defaultRunId = useMemo(() => {
+    if (!parentAgentId) return null;
+    const agentRuns = runs.filter((r) => r.parentAgentId === parentAgentId);
+    if (agentRuns.length === 0) return null;
+    return (
+      agentRuns.find((r) => r.status === "running")?.runId ??
+      agentRuns[0].runId
+    );
+  }, [parentAgentId, runs]);
+
   return (
     <WorkflowTopologyViewer
       theme={theme}
       compact={compact}
-      runs={runsQuery.data ?? []}
+      runs={runs}
+      selectedRunId={selectedRunId ?? defaultRunId}
+      onSelectRun={setSelectedRunId}
       workspaceLabel={workspace?.name || undefined}
       launching={launchMutation.isPending}
       onRefresh={() => void runsQuery.refetch()}

@@ -3,10 +3,31 @@ import { existsSync, mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import type { WorkflowRunInput, WorkflowRunStatus } from "../../shared/types";
+import type { WorkflowRunSummaryInput } from "../../shared/pill-summary.ts";
+import type { WorkflowRunInput, WorkflowRunStatus } from "../../shared/types.ts";
+
+export interface WorkflowCacheChange {
+  kind: "save" | "delete";
+  runId: string;
+  parentAgentId?: string;
+}
+
+export interface ParentAgentRunSummaryRow extends WorkflowRunSummaryInput {
+  parentAgentId: string;
+  workspaceId?: string;
+}
+
+type WorkflowCacheListener = (change: WorkflowCacheChange) => void;
+
+function nonEmptyString(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
 
 export class WorkflowCache {
   private db: DatabaseSync;
+  private listeners = new Set<WorkflowCacheListener>();
 
   constructor(dbPath?: string) {
     const finalPath =
@@ -26,6 +47,8 @@ export class WorkflowCache {
         id TEXT PRIMARY KEY,
         title TEXT,
         script_path TEXT,
+        workspace_id TEXT,
+        parent_agent_id TEXT,
         status TEXT NOT NULL,
         current_phase TEXT,
         phases_json TEXT NOT NULL,
@@ -61,12 +84,64 @@ export class WorkflowCache {
       "ALTER TABLE workflow_runs ADD COLUMN title TEXT;",
       "ALTER TABLE workflow_runs ADD COLUMN script_path TEXT;",
       "ALTER TABLE workflow_runs ADD COLUMN artifacts_json TEXT;",
+      "ALTER TABLE workflow_runs ADD COLUMN workspace_id TEXT;",
+      "ALTER TABLE workflow_runs ADD COLUMN parent_agent_id TEXT;",
     ];
     for (const sql of migrations) {
       try {
         this.db.exec(sql);
       } catch {
         // Column already exists.
+      }
+    }
+
+    this.db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_workflow_runs_parent_agent
+      ON workflow_runs(parent_agent_id, started_at DESC);
+    `);
+
+    this.backfillLegacyAgentLinks();
+  }
+
+  private backfillLegacyAgentLinks() {
+    const legacyRows = this.db
+      .prepare(
+        "SELECT id, input_json FROM workflow_runs WHERE (parent_agent_id IS NULL OR workspace_id IS NULL) AND input_json IS NOT NULL"
+      )
+      .all() as Array<{ id: string; input_json: string }>;
+
+    if (legacyRows.length === 0) return;
+
+    const updateStmt = this.db.prepare(
+      "UPDATE workflow_runs SET workspace_id = COALESCE(workspace_id, ?), parent_agent_id = COALESCE(parent_agent_id, ?) WHERE id = ?"
+    );
+    for (const row of legacyRows) {
+      try {
+        const parsed = JSON.parse(row.input_json) as Partial<WorkflowRunInput>;
+        const workspaceId = nonEmptyString(parsed.workspaceId) ?? null;
+        const parentAgentId = nonEmptyString(parsed.parentAgentId) ?? null;
+        if (workspaceId || parentAgentId) {
+          updateStmt.run(workspaceId, parentAgentId, row.id);
+        }
+      } catch {
+        // Ignore malformed legacy input_json.
+      }
+    }
+  }
+
+  public subscribe(listener: WorkflowCacheListener): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  private emitChange(change: WorkflowCacheChange) {
+    for (const listener of this.listeners) {
+      try {
+        listener(change);
+      } catch {
+        // Isolate subscriber errors from cache persistence.
       }
     }
   }
@@ -139,14 +214,24 @@ export class WorkflowCache {
 
   public saveRun(status: WorkflowRunStatus, input?: WorkflowRunInput) {
     const inputJson = input ? JSON.stringify(input) : null;
+    const workspaceId =
+      nonEmptyString(status.workspaceId) ?? nonEmptyString(input?.workspaceId) ?? null;
+    const parentAgentId =
+      nonEmptyString(status.parentAgentId) ??
+      nonEmptyString(input?.parentAgentId) ??
+      null;
+
     const stmt = this.db.prepare(`
       INSERT INTO workflow_runs (
-        id, title, script_path, status, current_phase, phases_json, reports_json,
-        artifacts_json, result_json, error, cached_steps, live_steps, started_at, completed_at, input_json
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        id, title, script_path, workspace_id, parent_agent_id, status, current_phase,
+        phases_json, reports_json, artifacts_json, result_json, error,
+        cached_steps, live_steps, started_at, completed_at, input_json
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
         title = COALESCE(excluded.title, workflow_runs.title),
         script_path = COALESCE(excluded.script_path, workflow_runs.script_path),
+        workspace_id = COALESCE(excluded.workspace_id, workflow_runs.workspace_id),
+        parent_agent_id = COALESCE(excluded.parent_agent_id, workflow_runs.parent_agent_id),
         status = excluded.status,
         current_phase = excluded.current_phase,
         phases_json = excluded.phases_json,
@@ -164,6 +249,8 @@ export class WorkflowCache {
       status.runId,
       status.title ?? null,
       status.scriptPath ?? null,
+      workspaceId,
+      parentAgentId,
       status.status,
       status.currentPhase ?? null,
       JSON.stringify(status.phases),
@@ -177,6 +264,12 @@ export class WorkflowCache {
       status.completedAt ?? null,
       inputJson
     );
+
+    this.emitChange({
+      kind: "save",
+      runId: status.runId,
+      parentAgentId: parentAgentId ?? undefined,
+    });
   }
 
   public getRunInput(runId: string): WorkflowRunInput | null {
@@ -193,8 +286,17 @@ export class WorkflowCache {
   }
 
   public deleteRun(runId: string) {
+    const existing = this.db
+      .prepare("SELECT parent_agent_id FROM workflow_runs WHERE id = ?")
+      .get(runId) as { parent_agent_id: string | null } | undefined;
     this.db.prepare("DELETE FROM workflow_runs WHERE id = ?").run(runId);
     this.db.prepare("DELETE FROM workflow_steps WHERE run_id = ?").run(runId);
+    if (!existing) return;
+    this.emitChange({
+      kind: "delete",
+      runId,
+      parentAgentId: nonEmptyString(existing.parent_agent_id),
+    });
   }
 
   public getRun(runId: string): WorkflowRunStatus | null {
@@ -212,11 +314,77 @@ export class WorkflowCache {
     return rows.map((row) => this.rowToStatus(row));
   }
 
+  public listRunsByParentAgent(
+    parentAgentId: string,
+    limit = 20
+  ): WorkflowRunStatus[] {
+    const rows = this.db
+      .prepare(
+        "SELECT * FROM workflow_runs WHERE parent_agent_id = ? ORDER BY started_at DESC LIMIT ?"
+      )
+      .all(parentAgentId, limit) as Record<string, any>[];
+    return rows.map((row) => this.rowToStatus(row));
+  }
+
+  public listRunSummariesByParentAgent(
+    parentAgentIds?: readonly string[]
+  ): ParentAgentRunSummaryRow[] {
+    let rows: Record<string, any>[];
+    if (parentAgentIds !== undefined) {
+      if (parentAgentIds.length === 0) return [];
+      const placeholders = parentAgentIds.map(() => "?").join(", ");
+      rows = this.db
+        .prepare(
+          `SELECT id, title, script_path, workspace_id, parent_agent_id, status, current_phase, started_at
+           FROM workflow_runs
+           WHERE parent_agent_id IN (${placeholders})
+           ORDER BY started_at DESC`
+        )
+        .all(...parentAgentIds) as Record<string, any>[];
+    } else {
+      rows = this.db
+        .prepare(
+          `SELECT id, title, script_path, workspace_id, parent_agent_id, status, current_phase, started_at
+           FROM workflow_runs
+           WHERE parent_agent_id IS NOT NULL
+           ORDER BY started_at DESC`
+        )
+        .all() as Record<string, any>[];
+    }
+
+    return rows
+      .filter((row) => Boolean(nonEmptyString(row.parent_agent_id)))
+      .map((row) => ({
+        runId: row.id,
+        title: row.title || undefined,
+        scriptPath: row.script_path || undefined,
+        workspaceId: nonEmptyString(row.workspace_id),
+        parentAgentId: String(row.parent_agent_id),
+        status: row.status,
+        currentPhase: row.current_phase || undefined,
+        startedAt: row.started_at,
+      }));
+  }
+
   private rowToStatus(row: Record<string, any>): WorkflowRunStatus {
+    let workspaceId = nonEmptyString(row.workspace_id);
+    let parentAgentId = nonEmptyString(row.parent_agent_id);
+    if ((!workspaceId || !parentAgentId) && typeof row.input_json === "string") {
+      try {
+        const parsed = JSON.parse(row.input_json) as Partial<WorkflowRunInput>;
+        workspaceId = workspaceId ?? nonEmptyString(parsed.workspaceId);
+        parentAgentId = parentAgentId ?? nonEmptyString(parsed.parentAgentId);
+      } catch {
+        // Ignore malformed input_json.
+      }
+    }
+
     return {
       runId: row.id,
       title: row.title || undefined,
       scriptPath: row.script_path || undefined,
+      workspaceId,
+      parentAgentId,
       status: row.status,
       currentPhase: row.current_phase || undefined,
       phases: JSON.parse(row.phases_json),

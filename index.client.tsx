@@ -4,6 +4,7 @@ import type {
   PluginSidebarItemProps,
 } from "@getpaseo/plugin/client";
 import { SidebarRow } from "@getpaseo/plugin/client/ui";
+import { attachWorkflowComposerPills } from "./client/pill-manager";
 import { WorkflowSettingsScreen } from "./client/settings-screen";
 import { WorkflowScreen } from "./client/workflow";
 import { WorkflowTimelineCard } from "./client/workflow-card";
@@ -170,6 +171,8 @@ export default function contribute(client: PluginClientContext) {
         await rpc(deleteWorkflowRpc, { runId });
       },
     }),
+
+    attachWorkflowComposerPills(client, WORKFLOWS_AGENT_PANEL_ID),
   ];
 
   return () => {

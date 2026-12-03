@@ -99,6 +99,16 @@ export function statusColor(colors: Colors, status: SemanticStatus): string {
   }
 }
 
+const DARK_RUNNING_RING_COLOR = "#5caaf6";
+const LIGHT_RUNNING_RING_COLOR = "#268ae0";
+
+export function resolveRunningRingColor(theme?: PluginTheme | null): string {
+  const resolved = resolveTheme(theme);
+  return isLightTheme(resolved.colors)
+    ? LIGHT_RUNNING_RING_COLOR
+    : DARK_RUNNING_RING_COLOR;
+}
+
 export function statusTextColor(colors: Colors, status: SemanticStatus): string {
   if (status === "running") {
     return isLightTheme(colors) ? colors.accent : colors.statusSuccess;

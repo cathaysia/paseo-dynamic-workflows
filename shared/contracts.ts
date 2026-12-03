@@ -1,6 +1,11 @@
-import { defineRpc } from "@getpaseo/plugin";
+import { defineRpc, defineSubscription } from "@getpaseo/plugin";
 import { z } from "zod";
-import { WorkflowRunInputSchema, WorkflowRunStatusSchema } from "./types.ts";
+import {
+  AgentWorkflowsEventSchema,
+  WorkflowRunInputSchema,
+  WorkflowRunStatusSchema,
+  WorkflowSummariesEventSchema,
+} from "./types.ts";
 
 export const runWorkflowRpc = defineRpc({
   name: "workflow.run",
@@ -51,4 +56,18 @@ export const deleteWorkflowRpc = defineRpc({
   output: z.object({
     success: z.boolean(),
   }),
+});
+
+export const watchWorkflowSummariesSub = defineSubscription({
+  name: "workflow.summaries",
+  input: z.object({}),
+  event: WorkflowSummariesEventSchema,
+});
+
+export const watchAgentWorkflowsSub = defineSubscription({
+  name: "workflow.agent-watch",
+  input: z.object({
+    agentId: z.string().min(1),
+  }),
+  event: AgentWorkflowsEventSchema,
 });
