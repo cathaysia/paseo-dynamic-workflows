@@ -23,6 +23,7 @@ import {
   MetaChip,
   StageView,
   StageViewToggle,
+  StatusIcon,
   StatusPill,
   formatElapsed,
   resolvePhaseStatus,
@@ -33,7 +34,6 @@ import {
   raisedRing,
   resolveTheme,
   statusColor,
-  statusIconName,
   statusTextColor,
   statusTint,
   tabularNums,
@@ -397,7 +397,7 @@ export function WorkflowTopologyViewer({
               ),
             }}
           >
-            <Icon name={statusIconName(st)} size={10} color={fg} />
+            <StatusIcon status={st} size={10} color={fg} />
             <Text
               style={{
                 fontSize: 10,

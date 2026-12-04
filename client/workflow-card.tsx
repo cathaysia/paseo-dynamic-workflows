@@ -9,6 +9,7 @@ import {
   retryAgentRpc,
 } from "../shared/contracts";
 import type { WorkflowTimelineData } from "../shared/timeline";
+import { StatusRing } from "./status-ring";
 import {
   ActionButton,
   CachePill,
@@ -198,11 +199,15 @@ export function WorkflowTimelineCard({
               ),
             }}
           >
-            <Icon
-              name={data.status === "failed" ? "Wrench" : "Workflow"}
-              size={15}
-              color={accentSignal}
-            />
+            {data.status === "running" ? (
+              <StatusRing color={accentSignal} ringSize={12} frameSize={15} />
+            ) : (
+              <Icon
+                name={data.status === "failed" ? "Wrench" : "Workflow"}
+                size={15}
+                color={accentSignal}
+              />
+            )}
           </View>
 
           <View style={{ flex: 1, minWidth: 0, gap: 2 }}>

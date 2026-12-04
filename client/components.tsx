@@ -3,6 +3,7 @@ import { Icon, ScrollView } from "@getpaseo/plugin/client/ui";
 import { useEffect, useMemo, useState } from "react";
 import { Pressable, Text, View, type StyleProp, type ViewStyle } from "react-native";
 import type { WorkflowPhase, WorkflowWorkerItem } from "../shared/types";
+import { StatusRing } from "./status-ring";
 import {
   monoFontFamily,
   raisedRing,
@@ -27,6 +28,22 @@ export function formatElapsed(startedAt?: number, completedAt?: number): string 
   const mins = Math.floor(diffSec / 60);
   const secs = diffSec % 60;
   return `${mins}m ${secs}s`;
+}
+
+export function StatusIcon({
+  status,
+  size,
+  color,
+}: {
+  status: SemanticStatus;
+  size: number;
+  color: string;
+}) {
+  return status === "running" ? (
+    <StatusRing color={color} ringSize={size} />
+  ) : (
+    <Icon name={statusIconName(status)} size={size} color={color} />
+  );
 }
 
 export function StatusPill({
@@ -56,7 +73,7 @@ export function StatusPill({
         borderColor: withAlpha(tintBase, 0.28),
       }}
     >
-      <Icon name={statusIconName(status)} size={11} color={fg} />
+      <StatusIcon status={status} size={11} color={fg} />
       <Text
         numberOfLines={1}
         style={[
@@ -443,7 +460,7 @@ export function WorkerTile({
             minWidth: 0,
           }}
         >
-          <Icon name={statusIconName(wStatus)} size={13} color={fg} />
+          <StatusIcon status={wStatus} size={13} color={fg} />
           <Text
             numberOfLines={1}
             style={{
@@ -937,7 +954,7 @@ export function StageSwimlanes({
                         minWidth: 0,
                       }}
                     >
-                      <Icon name={statusIconName(pStatus)} size={13} color={fg} />
+                      <StatusIcon status={pStatus} size={13} color={fg} />
                       <Text
                         numberOfLines={1}
                         style={{
@@ -1183,7 +1200,7 @@ export function StagePipeline({
         return (
           <View key={`${idx}:${phase.title}`} style={{ flexDirection: "row", gap: 10 }}>
             <View style={{ width: 16, alignItems: "center", paddingTop: 10 }}>
-              <Icon name={statusIconName(pStatus)} size={14} color={fg} />
+              <StatusIcon status={pStatus} size={14} color={fg} />
               {!isLast ? (
                 <View
                   style={{

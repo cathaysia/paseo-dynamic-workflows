@@ -227,7 +227,6 @@ export function Icon({
   color?: string;
 }) {
   const path = name ? ICON_PATHS[name] : null;
-  const isSpinner = name === "LoaderCircle";
   return (
     <svg
       width={size}
@@ -238,7 +237,6 @@ export function Icon({
       strokeWidth={1.75}
       strokeLinecap="round"
       strokeLinejoin="round"
-      className={isSpinner ? "wf-spin" : undefined}
       style={{ flexShrink: 0, display: "block" }}
     >
       {path ?? <circle cx="12" cy="12" r="8" />}
