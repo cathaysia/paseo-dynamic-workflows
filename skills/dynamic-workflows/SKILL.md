@@ -27,6 +27,24 @@ Invoke `run_dynamic_workflow` automatically when ANY of these conditions hold:
 - `retry_dynamic_workflow_agent({ runId, agentName? })`: Invalidate one subagent's cache entry and replay all other completed asks at 0 tokens.
 - `cancel_dynamic_workflow({ runId })`: Cancel a running workflow.
 
+## Required Provider/Model Selection
+
+- Before launching a workflow that calls `agent().ask()`, MUST explicitly set the tool's `subagentModel` to a confirmed full `provider/model` value. Do not rely on omitted model parameters to inherit the parent model.
+- Resolve the selection outside the workflow script before calling the tool. Use the current agent's confirmed provider and model unless the user requests another model. If unknown, use `get_agent_status` for the current agent or `list_providers` / `list_models` to discover an available model before launching. NEVER guess a model ID.
+- Every per-agent `provider` override MUST also contain the full `provider/model` value. Bare provider names (`codex`, `claude`), bare model IDs, and separate `{ provider, model }` fields are invalid for model selection in this DSL. Omit per-agent overrides to use the explicit `subagentModel` default.
+- If creation fails with `Expected config.provider in "provider/model" format`, correct the selection and call `run_dynamic_workflow` again. Blindly retrying the failed run reuses its original invalid input.
+
+Example tool input, when the current agent is confirmed to use `codex/gpt-6.1-sol`:
+
+```json
+{
+  "subagentModel": "codex/gpt-6.1-sol",
+  "script": "return await agent('reader').ask('Read the requested files and summarize.');"
+}
+```
+
+The scripts below assume this explicit tool-level default. When running a script through `/workflow`, set a confirmed full provider/model in each agent's `provider` configuration, or configure the plugin's default subagent model first.
+
 ## TypeScript Sandbox Primitives
 
 - `phase(title)` or `await phase(title, async () => ...)`: Marks a stage in Paseo's swimlane pipeline. Scoped `phase(title, fn)` lets stages overlap and stream per-item downstream work without waiting for the entire upstream stage to finish.

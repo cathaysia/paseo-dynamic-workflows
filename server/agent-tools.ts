@@ -85,7 +85,7 @@ export function createWorkflowAgentTools(
           .min(1)
           .optional()
           .describe(
-            "Optional default provider/model for subagents (e.g. claude/sonnet, codex/gpt-5.4). Omit to inherit the current agent provider."
+            "Explicit default provider/model for subagents. Set this whenever the workflow calls agent().ask(), using a confirmed full value such as codex/gpt-6.1-sol. Do not rely on automatic inheritance or pass a bare provider name or bare model ID. Per-agent provider overrides must also use provider/model format."
           ),
       })
       .strict()
