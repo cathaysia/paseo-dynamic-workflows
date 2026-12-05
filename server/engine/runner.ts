@@ -153,50 +153,79 @@ function mergeDependsOn(
   return [...new Set(merged)];
 }
 
+async function cleanupAgentHandle(handle: PaseoAgentHandle): Promise<void> {
+  try {
+    if (typeof (handle as any).kill === "function") {
+      await (handle as any).kill();
+    } else if (typeof handle.archive === "function") {
+      await handle.archive();
+    } else if (typeof handle.detach === "function") {
+      await handle.detach();
+    }
+  } catch {
+    // Best-effort cleanup of child agents.
+  }
+}
+
+function cloneStatus(status: WorkflowRunStatus): WorkflowRunStatus {
+  return JSON.parse(JSON.stringify(status)) as WorkflowRunStatus;
+}
+
+export interface WorkflowStartHandle {
+  runId: string;
+  status: WorkflowRunStatus;
+  promise: Promise<WorkflowRunStatus>;
+}
+
 export class WorkflowRunner {
   private cache: WorkflowCache;
   private activeRuns = new Map<
     string,
-    { agentHandles: Map<string, PaseoAgentHandle>; cancelled: boolean }
+    {
+      agentHandles: Map<string, PaseoAgentHandle>;
+      cancelled: boolean;
+      status: WorkflowRunStatus;
+    }
   >();
 
   constructor(cache?: WorkflowCache) {
     this.cache = cache || new WorkflowCache();
   }
 
+  public isRunning(runId: string): boolean {
+    return this.activeRuns.has(runId);
+  }
+
   public async cancel(runId: string): Promise<{ success: boolean }> {
     const active = this.activeRuns.get(runId);
     if (active) {
       active.cancelled = true;
+      active.status.status = "cancelled";
+      active.status.error = "Workflow cancelled by user";
+      active.status.completedAt = Date.now();
       for (const handle of active.agentHandles.values()) {
-        try {
-          if (typeof (handle as any).kill === "function") {
-            await (handle as any).kill();
-          } else if (typeof handle.archive === "function") {
-            await handle.archive();
-          } else if (typeof handle.detach === "function") {
-            await handle.detach();
-          }
-        } catch {
-          // Best-effort cleanup of child agents.
-        }
+        await cleanupAgentHandle(handle);
       }
       this.activeRuns.delete(runId);
     }
     const current = this.cache.getRun(runId);
     if (current) {
       current.status = "cancelled";
-      current.completedAt = Date.now();
+      current.error = current.error || "Workflow cancelled by user";
+      current.completedAt = current.completedAt ?? Date.now();
       this.cache.saveRun(current);
     }
     return { success: true };
   }
 
-  public async retryAgent(
+  public startRetryAgent(
     runId: string,
     agentName: string,
     paseo: PaseoApi
-  ): Promise<WorkflowRunStatus> {
+  ): WorkflowStartHandle {
+    if (this.activeRuns.has(runId)) {
+      throw new Error(`Cannot retry: workflow run '${runId}' is already running.`);
+    }
     const input = this.cache.getRunInput(runId);
     if (!input) {
       throw new Error(
@@ -206,7 +235,15 @@ export class WorkflowRunner {
     if (agentName.trim()) {
       this.cache.invalidateStep(agentName.trim());
     }
-    return await this.run(input, paseo, runId);
+    return this.start(input, paseo, runId);
+  }
+
+  public async retryAgent(
+    runId: string,
+    agentName: string,
+    paseo: PaseoApi
+  ): Promise<WorkflowRunStatus> {
+    return await this.startRetryAgent(runId, agentName, paseo).promise;
   }
 
   public async run(
@@ -215,6 +252,15 @@ export class WorkflowRunner {
     existingRunId?: string,
     onStart?: (runId: string) => void
   ): Promise<WorkflowRunStatus> {
+    return await this.start(input, paseo, existingRunId, onStart).promise;
+  }
+
+  public start(
+    input: WorkflowRunInput,
+    paseo: PaseoApi,
+    existingRunId?: string,
+    onStart?: (runId: string) => void
+  ): WorkflowStartHandle {
     const runId =
       existingRunId ||
       `dwf-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
@@ -222,8 +268,6 @@ export class WorkflowRunner {
 
     const limiter = new ConcurrencyLimiter(input.maxConcurrency || 4);
     const agentHandles = new Map<string, PaseoAgentHandle>();
-    const activeRunState = { agentHandles, cancelled: false };
-    this.activeRuns.set(runId, activeRunState);
 
     const phaseStorage = new AsyncLocalStorage<WorkflowPhase>();
     const scopedInFlight = new Map<WorkflowPhase, number>();
@@ -245,6 +289,9 @@ export class WorkflowRunner {
       startedAt: Date.now(),
     };
 
+    const activeRunState = { agentHandles, cancelled: false, status };
+    this.activeRuns.set(runId, activeRunState);
+
     let timelineChain: Promise<void> = Promise.resolve();
     const syncTimeline = () => {
       if (!input.parentAgentId) return timelineChain;
@@ -264,6 +311,12 @@ export class WorkflowRunner {
     };
 
     const persistAndSync = () => {
+      if (activeRunState.cancelled) {
+        status.status = "cancelled";
+        if (!status.error) {
+          status.error = "Workflow cancelled by user";
+        }
+      }
       this.cache.saveRun(status, input);
       void syncTimeline();
     };
@@ -456,60 +509,107 @@ export class WorkflowRunner {
           });
 
           const startedMs = Date.now();
+          const timeoutMs =
+            typeof options?.timeoutMs === "number" &&
+            Number.isFinite(options.timeoutMs) &&
+            options.timeoutMs > 0
+              ? options.timeoutMs
+              : 600_000;
+          const retries =
+            typeof options?.retries === "number" &&
+            Number.isInteger(options.retries) &&
+            options.retries > 0
+              ? options.retries
+              : 0;
+
           return await limiter.run(async () => {
-            if (activeRunState.cancelled) {
-              throw new Error("Workflow cancelled by user");
-            }
-
-            let handle = agentHandles.get(agentName);
-
-            if (!handle) {
-              const systemPrompt = [config.system, SUBAGENT_NO_RECURSION_PROMPT]
-                .filter(Boolean)
-                .join("\n\n");
-              handle = await paseo.agents.create({
-                config: {
-                  provider,
-                  systemPrompt,
-                },
-                cwd: input.cwd,
-                parent: input.parentAgentId,
-                title: `[WF] ${agentName}`,
-                prompt,
-                labels: {
-                  [WORKFLOW_ROLE_LABEL]: WORKFLOW_SUBAGENT_ROLE,
-                  "paseo-dynamic-workflows/run-id": runId,
-                },
-                metadata: {
-                  "paseo-dynamic-workflows": {
-                    isSubagent: true,
-                    runId,
-                    agentName,
-                  },
-                },
-                worktree: branchName
-                  ? { mode: "branch-off", newBranch: branchName }
-                  : undefined,
+            const failWorker = (err: unknown) => {
+              upsertWorker(currentPhase, {
+                id: workerId,
+                name: agentName,
+                model: provider,
+                status: "failed",
+                duration: formatDuration(Date.now() - startedMs),
+                dependsOn,
+                worktree: branchName,
+                outputSnippet: summarizeSnippet(
+                  err instanceof Error ? err.message : String(err)
+                ),
               });
-              agentHandles.set(agentName, handle);
-            } else {
-              await handle.send(prompt);
+            };
+
+            if (activeRunState.cancelled) {
+              const cancelErr = new Error("Workflow cancelled by user");
+              failWorker(cancelErr);
+              throw cancelErr;
             }
 
-            const timeoutMs = options?.timeoutMs || 600_000;
-            const retries = options?.retries ?? 0;
             let lastErr: unknown = null;
 
             for (let attempt = 0; attempt <= retries; attempt++) {
               if (activeRunState.cancelled) {
-                throw new Error("Workflow cancelled by user");
+                const cancelErr = new Error("Workflow cancelled by user");
+                failWorker(cancelErr);
+                throw cancelErr;
               }
 
+              let retryable = true;
               try {
-                if (attempt > 0) {
+                let handle = agentHandles.get(agentName);
+
+                if (!handle) {
+                  const systemPrompt = [
+                    config.system,
+                    SUBAGENT_NO_RECURSION_PROMPT,
+                  ]
+                    .filter(Boolean)
+                    .join("\n\n");
+                  const created = await paseo.agents.create({
+                    config: {
+                      provider,
+                      systemPrompt,
+                    },
+                    cwd: input.cwd,
+                    parent: input.parentAgentId,
+                    title: `[WF] ${agentName}`,
+                    prompt,
+                    labels: {
+                      [WORKFLOW_ROLE_LABEL]: WORKFLOW_SUBAGENT_ROLE,
+                      "paseo-dynamic-workflows/run-id": runId,
+                    },
+                    metadata: {
+                      "paseo-dynamic-workflows": {
+                        isSubagent: true,
+                        runId,
+                        agentName,
+                      },
+                    },
+                    worktree: branchName
+                      ? { mode: "branch-off", newBranch: branchName }
+                      : undefined,
+                  });
+                  if (activeRunState.cancelled) {
+                    await cleanupAgentHandle(created);
+                    retryable = false;
+                    throw new Error("Workflow cancelled by user");
+                  }
+                  handle = created;
+                  agentHandles.set(agentName, handle);
+                } else {
                   await handle.send(prompt);
                 }
+
+                if (activeRunState.cancelled) {
+                  retryable = false;
+                  throw new Error("Workflow cancelled by user");
+                }
+
                 const turnResult = await handle.waitForFinish(timeoutMs);
+
+                if (activeRunState.cancelled) {
+                  retryable = false;
+                  throw new Error("Workflow cancelled by user");
+                }
 
                 if (turnResult.status === "error") {
                   throw new Error(
@@ -517,10 +617,49 @@ export class WorkflowRunner {
                   );
                 }
 
-                const lastMessage = turnResult.lastMessage || "";
+                if (turnResult.status === "timeout") {
+                  agentHandles.delete(agentName);
+                  await cleanupAgentHandle(handle);
+                  throw new Error(
+                    `Subagent '${agentName}' timed out after ${formatDuration(timeoutMs)}`
+                  );
+                }
+
+                if (turnResult.status === "permission") {
+                  agentHandles.delete(agentName);
+                  await cleanupAgentHandle(handle);
+                  retryable = false;
+                  const pendingCount =
+                    turnResult.final?.pendingPermissions?.length ?? 0;
+                  const detail =
+                    pendingCount > 0
+                      ? ` (${pendingCount} pending permission request${pendingCount === 1 ? "" : "s"})`
+                      : "";
+                  throw new Error(
+                    `Subagent '${agentName}' stopped waiting for permission approval${detail}`
+                  );
+                }
+
+                if (turnResult.status !== "idle") {
+                  agentHandles.delete(agentName);
+                  await cleanupAgentHandle(handle);
+                  throw new Error(
+                    `Subagent '${agentName}' ended with unexpected status '${String(turnResult.status)}'`
+                  );
+                }
+
+                const lastMessage = turnResult.lastMessage ?? "";
                 const parsed = parseResponse<T>(lastMessage);
 
-                workflowCache.saveStep(runId, agentName, prompt, parsed, provider);
+                if (lastMessage.trim().length > 0) {
+                  workflowCache.saveStep(
+                    runId,
+                    agentName,
+                    prompt,
+                    parsed,
+                    provider
+                  );
+                }
                 upsertWorker(currentPhase, {
                   id: workerId,
                   name: agentName,
@@ -534,19 +673,12 @@ export class WorkflowRunner {
                 return parsed;
               } catch (err: unknown) {
                 lastErr = err;
-                if (attempt === retries) {
-                  upsertWorker(currentPhase, {
-                    id: workerId,
-                    name: agentName,
-                    model: provider,
-                    status: "failed",
-                    duration: formatDuration(Date.now() - startedMs),
-                    dependsOn,
-                    worktree: branchName,
-                    outputSnippet: summarizeSnippet(
-                      err instanceof Error ? err.message : String(err)
-                    ),
-                  });
+                if (
+                  !retryable ||
+                  activeRunState.cancelled ||
+                  attempt === retries
+                ) {
+                  failWorker(err);
                   throw err;
                 }
               }
@@ -781,6 +913,7 @@ export class WorkflowRunner {
       },
     };
 
+    let compiledScript: vm.Script;
     try {
       let scriptSource = input.script || "";
       if (input.path) {
@@ -792,68 +925,94 @@ export class WorkflowRunner {
         throw new Error("No workflow script or valid path provided.");
       }
 
-      const sandbox = {
-        agent,
-        world,
-        files,
-        artifact,
-        phase,
-        log,
-        report,
-        Promise,
-        JSON,
-        Math,
-        Date,
-        Array,
-        Object,
-        Map,
-        Set,
-        RegExp,
-        Error,
-        console,
-        Buffer,
-        setTimeout,
-        clearTimeout,
-      };
-
-      const context = vm.createContext(sandbox);
       const runnableCode = transpileWorkflowScript(scriptSource);
-      const result = await vm.runInContext(runnableCode, context, {
-        timeout: 3_600_000,
-      });
-
-      for (const p of status.phases) {
-        if (p.status === "running") {
-          refreshPhaseStatus(p, true);
-        }
-      }
-
-      if (activeRunState.cancelled) {
-        status.status = "cancelled";
-        status.error = "Workflow cancelled by user";
-      } else {
-        status.status = "completed";
-        status.result = normalizeVmValue(result);
-      }
-      status.completedAt = Date.now();
-      persistAndSync();
-      await timelineChain;
-      return status;
+      compiledScript = new vm.Script(runnableCode);
     } catch (err: unknown) {
-      for (const p of status.phases) {
-        if (p.status === "running") {
-          p.status = "failed";
-        }
-      }
       status.status = activeRunState.cancelled ? "cancelled" : "failed";
       status.error = err instanceof Error ? err.message : String(err);
       status.completedAt = Date.now();
       persistAndSync();
-      await timelineChain;
-      return status;
-    } finally {
       this.activeRuns.delete(runId);
+      const snapshot = cloneStatus(status);
+      return {
+        runId,
+        status: snapshot,
+        promise: timelineChain.then(() => cloneStatus(status)),
+      };
     }
+
+    const sandbox = {
+      agent,
+      world,
+      files,
+      artifact,
+      phase,
+      log,
+      report,
+      Promise,
+      JSON,
+      Math,
+      Date,
+      Array,
+      Object,
+      Map,
+      Set,
+      RegExp,
+      Error,
+      console,
+      Buffer,
+      setTimeout,
+      clearTimeout,
+    };
+
+    const context = vm.createContext(sandbox);
+    const initialSnapshot = cloneStatus(status);
+
+    const promise = (async (): Promise<WorkflowRunStatus> => {
+      try {
+        const result = await compiledScript.runInContext(context, {
+          timeout: 3_600_000,
+        });
+
+        for (const p of status.phases) {
+          if (p.status === "running") {
+            refreshPhaseStatus(p, true);
+          }
+        }
+
+        if (activeRunState.cancelled) {
+          status.status = "cancelled";
+          status.error = "Workflow cancelled by user";
+        } else {
+          status.status = "completed";
+          status.result = normalizeVmValue(result);
+        }
+        status.completedAt = Date.now();
+        persistAndSync();
+        await timelineChain;
+        return status;
+      } catch (err: unknown) {
+        for (const p of status.phases) {
+          if (p.status === "running") {
+            p.status = "failed";
+          }
+        }
+        status.status = activeRunState.cancelled ? "cancelled" : "failed";
+        status.error = err instanceof Error ? err.message : String(err);
+        status.completedAt = Date.now();
+        persistAndSync();
+        await timelineChain;
+        return status;
+      } finally {
+        this.activeRuns.delete(runId);
+      }
+    })();
+
+    return {
+      runId,
+      status: initialSnapshot,
+      promise,
+    };
   }
 }
 

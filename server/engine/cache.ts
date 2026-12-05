@@ -169,9 +169,17 @@ export class WorkflowCache {
       | undefined;
     if (!row) return null;
     try {
-      return { hit: true, value: JSON.parse(row.result_json) };
+      const value: unknown = JSON.parse(row.result_json);
+      // Ignore empty-string entries (including legacy rows poisoned by silent timeouts).
+      if (typeof value === "string" && value.trim().length === 0) {
+        return null;
+      }
+      return { hit: true, value };
     } catch {
       // Backwards compatibility for pre-existing rows stored as raw strings.
+      if (row.result_json.trim().length === 0) {
+        return null;
+      }
       return { hit: true, value: row.result_json };
     }
   }
@@ -183,6 +191,9 @@ export class WorkflowCache {
     result: unknown,
     model?: string
   ) {
+    if (typeof result === "string" && result.trim().length === 0) {
+      return;
+    }
     const promptHash = this.hash(agentName, prompt);
     const resultJson = JSON.stringify(result === undefined ? null : result);
     const stmt = this.db.prepare(`

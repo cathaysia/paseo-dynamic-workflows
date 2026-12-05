@@ -58,7 +58,7 @@ export default function contribute(server: PluginServerContext) {
 
   server.handle(runWorkflowRpc, async (input, { paseo }) => {
     await settingsReady;
-    return await runner.run(
+    const started = runner.start(
       {
         ...input,
         maxConcurrency:
@@ -69,6 +69,8 @@ export default function contribute(server: PluginServerContext) {
       },
       paseo
     );
+    void started.promise.catch(() => {});
+    return started.status;
   });
 
   server.handle(getWorkflowStatusRpc, async (input) => {
@@ -84,7 +86,9 @@ export default function contribute(server: PluginServerContext) {
   });
 
   server.handle(retryAgentRpc, async (input, { paseo }) => {
-    return await runner.retryAgent(input.runId, input.agentName, paseo);
+    const started = runner.startRetryAgent(input.runId, input.agentName, paseo);
+    void started.promise.catch(() => {});
+    return started.status;
   });
 
   server.handle(deleteWorkflowRpc, async (input) => {

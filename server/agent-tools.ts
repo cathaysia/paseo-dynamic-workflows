@@ -1,9 +1,32 @@
-import { defineAgentTool, type AgentToolDefinition } from "@getpaseo/plugin/server";
+import type { PaseoApi } from "@getpaseo/client";
+import {
+  defineAgentTool,
+  type AgentToolDefinition,
+  type AgentToolResult,
+} from "@getpaseo/plugin/server";
 import { z } from "zod";
 import type { WorkflowSettings } from "../shared/settings";
 import type { WorkflowRunStatus } from "../shared/types";
 import type { WorkflowCache } from "./engine/cache";
-import type { WorkflowRunner } from "./engine/runner";
+import type { WorkflowRunner, WorkflowStartHandle } from "./engine/runner";
+
+export const DEFAULT_TOOL_WAIT_MS = 30_000;
+export const MAX_TOOL_WAIT_MS = 120_000;
+const MAX_NOTIFY_WAIT_ROUNDS = 10;
+const NOTIFY_WAIT_ROUND_MS = 60_000;
+const PERMISSION_POLL_DELAY_MS = 5_000;
+
+function sleepUnref(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, ms);
+    timer.unref?.();
+  });
+}
+
+function formatElapsedSeconds(startedAt: number): string {
+  const secs = Math.max(0, (Date.now() - startedAt) / 1000);
+  return `${secs.toFixed(1)}s`;
+}
 
 function summarizeRun(status: WorkflowRunStatus): string {
   const totalSteps = status.cachedStepsCount + status.liveStepsCount;
@@ -40,16 +63,226 @@ function summarizeRun(status: WorkflowRunStatus): string {
   return lines.join("\n");
 }
 
+function summarizeDetachedRun(
+  status: WorkflowRunStatus,
+  notifyOnFinish: boolean
+): string {
+  const lines = [
+    `Workflow ${status.title ? `"${status.title}" ` : ""}(${status.runId}): RUNNING IN BACKGROUND (${formatElapsedSeconds(status.startedAt)} elapsed)`,
+    `Steps so far: ${status.liveStepsCount} live, ${status.cachedStepsCount} cached`,
+  ];
+  if (status.currentPhase) {
+    lines.push(`Current phase: ${status.currentPhase}`);
+  }
+  lines.push(
+    "Execution continues asynchronously in Paseo and will NOT be cancelled when this tool returns."
+  );
+  if (notifyOnFinish) {
+    lines.push(
+      "You will automatically receive a follow-up message with the full summary once the workflow finishes. End your turn or work on independent tasks instead of polling in a loop."
+    );
+  }
+  lines.push(
+    `Use get_dynamic_workflow_status({ runId: "${status.runId}" }) to inspect progress or cancel_dynamic_workflow({ runId: "${status.runId}" }) to stop it.`
+  );
+  return lines.join("\n");
+}
+
+async function deliverCompletionNotification(
+  paseo: PaseoApi,
+  parentAgentId: string,
+  finalStatus: WorkflowRunStatus
+): Promise<void> {
+  const parentHandle = paseo.agents.ref(parentAgentId);
+  if (!parentHandle || typeof parentHandle.send !== "function") {
+    return;
+  }
+
+  // Calling send() without sourceAgentId defaults to human-style interrupt, so
+  // wait until the parent agent is idle before delivering the completion update.
+  if (typeof parentHandle.refresh === "function") {
+    for (let round = 0; round < MAX_NOTIFY_WAIT_ROUNDS; round++) {
+      const refetched = await parentHandle.refresh().catch(() => null);
+      const snap = refetched?.agent;
+      if (!snap) break;
+      if (snap.archivedAt || snap.status === "closed") {
+        return;
+      }
+      const hasPendingPermissions =
+        Array.isArray(snap.pendingPermissions) &&
+        snap.pendingPermissions.length > 0;
+      const isRunning = snap.status === "running";
+      if (!isRunning && !hasPendingPermissions) {
+        break;
+      }
+      if (round === MAX_NOTIFY_WAIT_ROUNDS - 1) {
+        return;
+      }
+      if (!isRunning && hasPendingPermissions) {
+        await sleepUnref(PERMISSION_POLL_DELAY_MS);
+        continue;
+      }
+      if (typeof parentHandle.waitForFinish !== "function") {
+        return;
+      }
+      const waited = await parentHandle
+        .waitForFinish(NOTIFY_WAIT_ROUND_MS)
+        .catch(() => null);
+      if (!waited) {
+        return;
+      }
+      if (waited.final?.archivedAt || waited.final?.status === "closed") {
+        return;
+      }
+      if (waited.status === "idle" || waited.status === "error") {
+        break;
+      }
+      if (waited.status === "permission") {
+        await sleepUnref(PERMISSION_POLL_DELAY_MS);
+      }
+    }
+  }
+
+  const label =
+    finalStatus.status === "completed"
+      ? "[Dynamic Workflow Completed]"
+      : "[Dynamic Workflow Failed]";
+  const heading = `${label} ${finalStatus.title ? `"${finalStatus.title}" ` : ""}(${finalStatus.runId})`;
+  await parentHandle.send(`${heading}\n\n${summarizeRun(finalStatus)}`);
+}
+
+async function waitBrieflyOrDetach(
+  started: WorkflowStartHandle,
+  waitMs: number,
+  signal: AbortSignal
+): Promise<
+  { settled: true; status: WorkflowRunStatus } | { settled: false }
+> {
+  if (started.status.status !== "running") {
+    return { settled: true, status: await started.promise };
+  }
+  if (waitMs <= 0 || signal.aborted) {
+    return { settled: false };
+  }
+
+  return await new Promise((resolve) => {
+    let done = false;
+    const finish = (
+      result: { settled: true; status: WorkflowRunStatus } | { settled: false }
+    ) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      signal.removeEventListener("abort", onAbort);
+      resolve(result);
+    };
+
+    const onAbort = () => {
+      // Do NOT cancel the workflow on tool-call abort/timeout; detach cleanly.
+      finish({ settled: false });
+    };
+
+    const timer = setTimeout(() => {
+      finish({ settled: false });
+    }, waitMs);
+    timer.unref?.();
+
+    signal.addEventListener("abort", onAbort, { once: true });
+
+    void started.promise.then((finalStatus) => {
+      finish({ settled: true, status: finalStatus });
+    });
+  });
+}
+
 export function createWorkflowAgentTools(
   runner: WorkflowRunner,
   cache: WorkflowCache,
   getSettings: () => WorkflowSettings
 ): AgentToolDefinition[] {
+  const notificationQueues = new Map<string, Promise<void>>();
+
+  const enqueueNotification = (
+    paseo: PaseoApi,
+    parentAgentId: string,
+    finalStatus: WorkflowRunStatus
+  ) => {
+    const prev = notificationQueues.get(parentAgentId) ?? Promise.resolve();
+    const next = prev
+      .catch(() => {})
+      .then(() =>
+        deliverCompletionNotification(paseo, parentAgentId, finalStatus)
+      )
+      .catch((err) => {
+        console.error(
+          `[paseo-dynamic-workflows] failed to notify parent agent '${parentAgentId}' for run '${finalStatus.runId}':`,
+          err
+        );
+      })
+      .finally(() => {
+        if (notificationQueues.get(parentAgentId) === next) {
+          notificationQueues.delete(parentAgentId);
+        }
+      });
+    notificationQueues.set(parentAgentId, next);
+  };
+
+  const resolveToolRun = async (params: {
+    started: WorkflowStartHandle;
+    waitMs: number;
+    notifyOnFinish: boolean;
+    parentAgentId: string;
+    paseo: PaseoApi;
+    signal: AbortSignal;
+  }): Promise<AgentToolResult> => {
+    const { started, waitMs, notifyOnFinish, parentAgentId, paseo, signal } =
+      params;
+    const outcome = await waitBrieflyOrDetach(started, waitMs, signal);
+    if (outcome.settled) {
+      return {
+        text: summarizeRun(outcome.status),
+        structuredContent: outcome.status,
+        isError: outcome.status.status === "failed",
+      };
+    }
+
+    const latest = cache.getRun(started.runId) ?? started.status;
+    if (latest.status !== "running") {
+      const finalStatus = await started.promise;
+      return {
+        text: summarizeRun(finalStatus),
+        structuredContent: finalStatus,
+        isError: finalStatus.status === "failed",
+      };
+    }
+
+    if (notifyOnFinish && parentAgentId) {
+      void started.promise
+        .then((finalStatus) => {
+          if (finalStatus.status === "cancelled") return;
+          enqueueNotification(paseo, parentAgentId, finalStatus);
+        })
+        .catch(() => {});
+    } else {
+      void started.promise.catch(() => {});
+    }
+
+    return {
+      text: summarizeDetachedRun(latest, notifyOnFinish),
+      structuredContent: {
+        ...latest,
+        background: true,
+        notifyOnFinish,
+      },
+      isError: false,
+    };
+  };
+
   const runWorkflowTool = defineAgentTool({
     name: "run_dynamic_workflow",
     title: "Run Dynamic Workflow",
     description:
-      "Execute a TypeScript multi-agent dynamic workflow in Paseo with parallel subagents, SQLite zero-token step caching, deterministic world.run() command gates, and optional Git worktree isolation. Use proactively for long-horizon multi-stage tasks (3+ phases), parallel fan-out across 4+ files/modules, independent author-vs-reviewer verification, or iterative build/test-gated repair loops. Do NOT use for quick questions or small 1-3 file edits.",
+      "Execute a TypeScript multi-agent dynamic workflow in Paseo with parallel subagents, SQLite zero-token step caching, deterministic world.run() command gates, and optional Git worktree isolation. Waits up to waitMs (default 30s) for quick runs; longer workflows automatically continue in the background without timing out and notify this agent upon completion. Use proactively for long-horizon multi-stage tasks (3+ phases), parallel fan-out across 4+ files/modules, independent author-vs-reviewer verification, or iterative build/test-gated repair loops. Do NOT use for quick questions or small 1-3 file edits.",
     input: z
       .object({
         title: z
@@ -87,6 +320,21 @@ export function createWorkflowAgentTools(
           .describe(
             "Explicit default provider/model for subagents. Set this whenever the workflow calls agent().ask(), using a confirmed full value such as codex/gpt-6.1-sol. Do not rely on automatic inheritance or pass a bare provider name or bare model ID. Per-agent provider overrides must also use provider/model format."
           ),
+        waitMs: z
+          .number()
+          .int()
+          .min(0)
+          .max(MAX_TOOL_WAIT_MS)
+          .optional()
+          .describe(
+            "Milliseconds to wait inline before detaching to the background (0-120000, default 30000). Set 0 to launch in the background immediately."
+          ),
+        notifyOnFinish: z
+          .boolean()
+          .optional()
+          .describe(
+            "When detached to the background, send a completion summary message back to this agent once the workflow finishes (default true)."
+          ),
       })
       .strict()
       .refine((v) => Boolean(v.script?.trim() || v.path?.trim()), {
@@ -102,46 +350,32 @@ export function createWorkflowAgentTools(
       const subagentModel =
         input.subagentModel ||
         (settings.defaultSubagentModel.trim() || undefined);
+      const waitMs = input.waitMs ?? DEFAULT_TOOL_WAIT_MS;
+      const notifyOnFinish = input.notifyOnFinish ?? true;
 
-      let activeRunId: string | null = null;
-      const onAbort = () => {
-        if (activeRunId) {
-          void runner.cancel(activeRunId);
-        }
-      };
-      signal.addEventListener("abort", onAbort, { once: true });
+      const started = runner.start(
+        {
+          title: input.title,
+          script: input.script,
+          path: input.path,
+          cwd: agent.cwd,
+          workspaceId: agent.workspaceId ?? undefined,
+          parentAgentId: agent.id,
+          defaultProvider: agent.provider,
+          maxConcurrency,
+          subagentModel,
+        },
+        paseo
+      );
 
-      try {
-        const status = await runner.run(
-          {
-            title: input.title,
-            script: input.script,
-            path: input.path,
-            cwd: agent.cwd,
-            workspaceId: agent.workspaceId ?? undefined,
-            parentAgentId: agent.id,
-            defaultProvider: agent.provider,
-            maxConcurrency,
-            subagentModel,
-          },
-          paseo,
-          undefined,
-          (runId) => {
-            activeRunId = runId;
-            if (signal.aborted) {
-              void runner.cancel(runId);
-            }
-          }
-        );
-
-        return {
-          text: summarizeRun(status),
-          structuredContent: status,
-          isError: status.status === "failed",
-        };
-      } finally {
-        signal.removeEventListener("abort", onAbort);
-      }
+      return await resolveToolRun({
+        started,
+        waitMs,
+        notifyOnFinish,
+        parentAgentId: agent.id,
+        paseo,
+        signal,
+      });
     },
   });
 
@@ -219,7 +453,7 @@ export function createWorkflowAgentTools(
     name: "retry_dynamic_workflow_agent",
     title: "Retry Dynamic Workflow Agent",
     description:
-      "Invalidate the SQLite step cache for a single workflow subagent (or re-run from the failed stage when agentName is omitted) and replay all other completed steps at 0 tokens.",
+      "Invalidate the SQLite step cache for a single workflow subagent (or re-run from the failed stage when agentName is omitted) and replay all other completed steps at 0 tokens. Detaches to the background after waitMs (default 30s) and notifies this agent upon completion.",
     input: z
       .object({
         runId: z.string().trim().min(1).describe("Workflow run ID to retry."),
@@ -228,18 +462,44 @@ export function createWorkflowAgentTools(
           .trim()
           .optional()
           .describe("Specific subagent name whose cache should be invalidated before re-running."),
+        waitMs: z
+          .number()
+          .int()
+          .min(0)
+          .max(MAX_TOOL_WAIT_MS)
+          .optional()
+          .describe(
+            "Milliseconds to wait inline before detaching to the background (0-120000, default 30000)."
+          ),
+        notifyOnFinish: z
+          .boolean()
+          .optional()
+          .describe(
+            "When detached to the background, send a completion summary message back to this agent once the retry finishes (default true)."
+          ),
       })
       .strict(),
-    async execute({ runId, agentName }, { paseo, signal }) {
+    async execute({ runId, agentName, waitMs, notifyOnFinish }, { agent, paseo, signal }) {
       if (signal.aborted) {
         return { isError: true, text: "Retry cancelled before start." };
       }
-      const status = await runner.retryAgent(runId, agentName ?? "", paseo);
-      return {
-        text: summarizeRun(status),
-        structuredContent: status,
-        isError: status.status === "failed",
-      };
+      let started: WorkflowStartHandle;
+      try {
+        started = runner.startRetryAgent(runId, agentName ?? "", paseo);
+      } catch (err: unknown) {
+        return {
+          isError: true,
+          text: err instanceof Error ? err.message : String(err),
+        };
+      }
+      return await resolveToolRun({
+        started,
+        waitMs: waitMs ?? DEFAULT_TOOL_WAIT_MS,
+        notifyOnFinish: notifyOnFinish ?? true,
+        parentAgentId: agent.id,
+        paseo,
+        signal,
+      });
     },
   });
 

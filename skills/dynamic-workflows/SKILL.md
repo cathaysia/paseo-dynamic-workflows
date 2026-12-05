@@ -22,9 +22,9 @@ Invoke `run_dynamic_workflow` automatically when ANY of these conditions hold:
 
 ## Available Agent Tools
 
-- `run_dynamic_workflow({ title?, script?, path?, maxConcurrency?, subagentModel? })`: Run an inline TypeScript workflow script or a `.ts` file in the workspace.
+- `run_dynamic_workflow({ title?, script?, path?, maxConcurrency?, subagentModel?, waitMs?, notifyOnFinish? })`: Run an inline TypeScript workflow script or a `.ts` file in the workspace. Waits up to `waitMs` (default 30s, max 120s, `0` for immediate background) and then detaches cleanly without cancelling; when `notifyOnFinish` is true (default), Paseo sends a follow-up completion message once the background run finishes. End your turn or work on independent tasks instead of polling.
 - `get_dynamic_workflow_status({ runId?, limit? })`: Inspect one run or list recent runs.
-- `retry_dynamic_workflow_agent({ runId, agentName? })`: Invalidate one subagent's cache entry and replay all other completed asks at 0 tokens.
+- `retry_dynamic_workflow_agent({ runId, agentName?, waitMs?, notifyOnFinish? })`: Invalidate one subagent's cache entry and replay all other completed asks at 0 tokens (also detaches cleanly to the background after `waitMs`).
 - `cancel_dynamic_workflow({ runId })`: Cancel a running workflow.
 
 ## Required Provider/Model Selection
@@ -49,7 +49,7 @@ The scripts below assume this explicit tool-level default. When running a script
 
 - `phase(title)` or `await phase(title, async () => ...)`: Marks a stage in Paseo's swimlane pipeline. Scoped `phase(title, fn)` lets stages overlap and stream per-item downstream work without waiting for the entire upstream stage to finish.
 - `agent(name?, systemOrConfig?)`: Creates or reuses a subagent (`{ provider?, system?, isolation?: "worktree" | "local", dependsOn?: string[] }`).
-- `agent.ask<T>(prompt, { timeoutMs?, retries?, dependsOn? })`: Queries a subagent, parses JSON or text into `<T>`, and caches by `(agentName, promptHash)`.
+- `agent.ask<T>(prompt, { timeoutMs?, retries?, dependsOn? })`: Queries a subagent (default `timeoutMs`: 10 minutes), parses JSON or text into `<T>`, caches non-empty completed results by `(agentName, promptHash)`, and fails explicitly on error, timeout, or permission wait.
 - `world.run(command, args, { cwd?, env?, timeoutMs? })`: Runs a shell command, returns `{ exitCode, stdout, stderr }`, and attaches a deterministic gate badge to the active phase.
 - `files.glob(pattern)` / `files.grep(pattern, filePattern?)`: Discovers workspace files and line matches.
 - `report(data)` / `log(message)`: Emits structured telemetry entries.

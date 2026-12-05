@@ -2,8 +2,10 @@ import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { describe, it, type TestContext } from "node:test";
 import vm from "node:vm";
+import { createWorkflowAgentTools } from "../server/agent-tools.ts";
 import { WorkflowCache } from "../server/engine/cache.ts";
 import {
   WorkflowRunner,
@@ -45,12 +47,24 @@ function makeBaseSessionRequest(
   };
 }
 
+function createDeferred<T = void>() {
+  let resolve!: (value: T | PromiseLike<T>) => void;
+  const promise = new Promise<T>((r) => {
+    resolve = r;
+  });
+  return { promise, resolve };
+}
+
 function createRunnerFixture(t: TestContext) {
   const workDir = mkdtempSync(join(tmpdir(), "paseo-wf-test-"));
-  t.after(() => rmSync(workDir, { recursive: true, force: true }));
-
   const cache = new WorkflowCache(join(workDir, "cache.sqlite"));
-  t.after(() => cache.close());
+  t.after(() => {
+    try {
+      cache.close();
+    } finally {
+      rmSync(workDir, { recursive: true, force: true });
+    }
+  });
 
   const runner = new WorkflowRunner(cache);
   return { workDir, cache, runner };
@@ -978,8 +992,10 @@ describe("WorkflowRunner error handling, retries, cancellation, and cache safety
   it("cancels an in-flight workflow and archives spawned child agents", async (t) => {
     const { workDir, cache, runner } = createRunnerFixture(t);
     let archived = 0;
-    let releaseFinish: (() => void) | null = null;
+    const workerStarted = createDeferred();
+    const workerFinish = createDeferred();
     let startedRunId = "";
+    t.after(() => workerFinish.resolve());
 
     const paseo = {
       agents: {
@@ -987,14 +1003,13 @@ describe("WorkflowRunner error handling, retries, cancellation, and cache safety
           return {
             async send() {},
             async waitForFinish() {
-              await new Promise<void>((r) => {
-                releaseFinish = r;
-              });
+              workerStarted.resolve();
+              await workerFinish.promise;
               return { status: "idle", lastMessage: "done" };
             },
             async archive() {
               archived++;
-              releaseFinish?.();
+              workerFinish.resolve();
               return {};
             },
           };
@@ -1017,14 +1032,353 @@ describe("WorkflowRunner error handling, retries, cancellation, and cache safety
       }
     );
 
-    while (!releaseFinish) await Promise.resolve();
+    await Promise.race([
+      workerStarted.promise,
+      runPromise.then((res) => {
+        throw new Error(
+          `Workflow exited (${res.status}) before worker started: ${res.error ?? ""}`
+        );
+      }),
+    ]);
+
     const cancelRes = await runner.cancel(startedRunId);
     assert.deepEqual(cancelRes, { success: true });
 
     const finalStatus = await runPromise;
     assert.equal(archived, 1);
+    assert.equal(runner.isRunning(startedRunId), false);
     assert.equal(finalStatus.status, "cancelled");
     assert.equal(cache.getRun(startedRunId)?.status, "cancelled");
+    assert.equal(cache.getCachedStep("worker-1", "Long task"), null);
+    assert.equal(finalStatus.phases.length, 1);
+    assert.ok(!finalStatus.phases.some((p) => p.title === "Should Not Run"));
+    assert.equal(finalStatus.phases[0].workers?.[0].status, "failed");
+  });
+
+  it("cleans up a newly created handle when cancellation arrives during agents.create()", async (t) => {
+    const { workDir, runner } = createRunnerFixture(t);
+    const createEntered = createDeferred();
+    const releaseCreate = createDeferred();
+    let archived = 0;
+    let startedRunId = "";
+    t.after(() => releaseCreate.resolve());
+
+    const paseo = {
+      agents: {
+        async create() {
+          createEntered.resolve();
+          await releaseCreate.promise;
+          return {
+            async send() {},
+            async waitForFinish() {
+              return { status: "idle", lastMessage: "should never run" };
+            },
+            async archive() {
+              archived++;
+              return {};
+            },
+          };
+        },
+      },
+    } as any;
+
+    const runPromise = runner.run(
+      {
+        cwd: workDir,
+        script: `return await agent("mid-create").ask("Task");`,
+      },
+      paseo,
+      undefined,
+      (id) => {
+        startedRunId = id;
+      }
+    );
+
+    await createEntered.promise;
+    await runner.cancel(startedRunId);
+    releaseCreate.resolve();
+
+    const finalStatus = await runPromise;
+    assert.equal(finalStatus.status, "cancelled");
+    assert.equal(archived, 1);
+    assert.equal(runner.isRunning(startedRunId), false);
+  });
+
+  it("fails and archives subagents on waitForFinish timeout without caching empty output", async (t) => {
+    const { workDir, cache, runner } = createRunnerFixture(t);
+    let archived = 0;
+    const receivedTimeouts: Array<number | undefined> = [];
+
+    const paseo = {
+      agents: {
+        async create() {
+          return {
+            async send() {},
+            async waitForFinish(ms?: number) {
+              receivedTimeouts.push(ms);
+              return { status: "timeout", final: null, error: null, lastMessage: null };
+            },
+            async archive() {
+              archived++;
+              return { archivedAt: "2026-01-01T00:00:00.000Z" };
+            },
+          };
+        },
+      },
+    } as any;
+
+    const run = await runner.run(
+      {
+        cwd: workDir,
+        script: `return await agent("slow-worker").ask("Heavy task", { timeoutMs: 5000 });`,
+      },
+      paseo
+    );
+
+    assert.equal(run.status, "failed");
+    assert.match(run.error ?? "", /timed out after 5\.0s/i);
+    assert.deepEqual(receivedTimeouts, [5000]);
+    assert.equal(archived, 1);
+    assert.equal(run.phases[0].status, "failed");
+    assert.equal(run.phases[0].workers?.[0].status, "failed");
+    assert.equal(cache.getCachedStep("slow-worker", "Heavy task"), null);
+  });
+
+  it("recreates a fresh subagent handle when retrying after waitForFinish timeout", async (t) => {
+    const { workDir, cache, runner } = createRunnerFixture(t);
+    let createCalls = 0;
+    const archivedIds: number[] = [];
+    const receivedTimeouts: Array<number | undefined> = [];
+    let sendCalls = 0;
+
+    const paseo = {
+      agents: {
+        async create() {
+          const id = ++createCalls;
+          return {
+            async send() {
+              sendCalls++;
+            },
+            async waitForFinish(ms?: number) {
+              receivedTimeouts.push(ms);
+              if (id === 1) {
+                return { status: "timeout", final: null, error: null, lastMessage: null };
+              }
+              return { status: "idle", final: null, error: null, lastMessage: '{"recovered":true}' };
+            },
+            async archive() {
+              archivedIds.push(id);
+              return { archivedAt: "2026-01-01T00:00:00.000Z" };
+            },
+          };
+        },
+      },
+    } as any;
+
+    const run = await runner.run(
+      {
+        cwd: workDir,
+        script: `return await agent("timeout-retry").ask("Retry me", { timeoutMs: 2000, retries: 1 });`,
+      },
+      paseo
+    );
+
+    assert.equal(run.status, "completed");
+    assert.deepEqual(run.result, { recovered: true });
+    assert.equal(run.liveStepsCount, 1);
+    assert.equal(run.phases[0].workers?.[0].status, "completed");
+    assert.equal(createCalls, 2);
+    assert.deepEqual(archivedIds, [1]);
+    assert.deepEqual(receivedTimeouts, [2000, 2000]);
+    assert.equal(sendCalls, 0);
+    assert.deepEqual(cache.getCachedStep("timeout-retry", "Retry me"), {
+      hit: true,
+      value: { recovered: true },
+    });
+  });
+
+  it("fails immediately without retrying when waitForFinish returns permission status", async (t) => {
+    const { workDir, cache, runner } = createRunnerFixture(t);
+    let createCalls = 0;
+    let sendCalls = 0;
+    let waitCalls = 0;
+    let archived = 0;
+
+    const paseo = {
+      agents: {
+        async create() {
+          createCalls++;
+          return {
+            async send() {
+              sendCalls++;
+            },
+            async waitForFinish() {
+              waitCalls++;
+              return {
+                status: "permission",
+                final: { pendingPermissions: [{ id: "perm-1" }] },
+                error: null,
+                lastMessage: null,
+              };
+            },
+            async archive() {
+              archived++;
+              return { archivedAt: "2026-01-01T00:00:00.000Z" };
+            },
+          };
+        },
+      },
+    } as any;
+
+    const run = await runner.run(
+      {
+        cwd: workDir,
+        script: `return await agent("blocked-worker").ask("Needs perm", { retries: 2 });`,
+      },
+      paseo
+    );
+
+    assert.equal(run.status, "failed");
+    assert.match(run.error ?? "", /permission approval \(1 pending permission request\)/i);
+    assert.equal(createCalls, 1);
+    assert.equal(sendCalls, 0);
+    assert.equal(waitCalls, 1);
+    assert.equal(archived, 1);
+    assert.equal(run.phases[0].status, "failed");
+    assert.equal(run.phases[0].workers?.[0].status, "failed");
+    assert.equal(cache.getCachedStep("blocked-worker", "Needs perm"), null);
+  });
+
+  it("handles unexpected waitForFinish status and skips caching empty idle messages", async (t) => {
+    const { workDir, cache, runner } = createRunnerFixture(t);
+    let archived = 0;
+
+    const unexpectedPaseo = {
+      agents: {
+        async create() {
+          return {
+            async send() {},
+            async waitForFinish() {
+              return { status: "aborted", final: null, error: null, lastMessage: null };
+            },
+            async archive() {
+              archived++;
+              return {};
+            },
+          };
+        },
+      },
+    } as any;
+
+    const failedRun = await runner.run(
+      {
+        cwd: workDir,
+        script: `return await agent("weird-worker").ask("Check");`,
+      },
+      unexpectedPaseo
+    );
+    assert.equal(failedRun.status, "failed");
+    assert.match(failedRun.error ?? "", /unexpected status 'aborted'/i);
+    assert.equal(archived, 1);
+    assert.equal(cache.getCachedStep("weird-worker", "Check"), null);
+
+    const emptyIdlePaseo = {
+      agents: {
+        async create() {
+          return {
+            async send() {},
+            async waitForFinish() {
+              return { status: "idle", final: null, error: null, lastMessage: "" };
+            },
+            async archive() {
+              return {};
+            },
+          };
+        },
+      },
+    } as any;
+
+    const emptyIdleRun = await runner.run(
+      {
+        cwd: workDir,
+        script: `return await agent("quiet-worker").ask("Silent edit");`,
+      },
+      emptyIdlePaseo
+    );
+    assert.equal(emptyIdleRun.status, "completed");
+    assert.equal(emptyIdleRun.result, "");
+    assert.equal(cache.getCachedStep("quiet-worker", "Silent edit"), null);
+  });
+
+  it("marks worker failed instead of running when subagent creation throws", async (t) => {
+    const { workDir, runner } = createRunnerFixture(t);
+    const paseo = {
+      agents: {
+        async create() {
+          throw new Error('Expected config.provider in "provider/model" format');
+        },
+      },
+    } as any;
+
+    const run = await runner.run(
+      {
+        cwd: workDir,
+        defaultProvider: "codex",
+        script: `return await agent("bad-provider").ask("Check");`,
+      },
+      paseo
+    );
+
+    assert.equal(run.status, "failed");
+    assert.match(run.error ?? "", /provider\/model/);
+    assert.equal(run.phases[0].workers?.[0].status, "failed");
+    assert.match(run.phases[0].workers?.[0].outputSnippet ?? "", /provider\/model/);
+  });
+
+  it("refuses to persist empty-string steps, ignores legacy poisoned rows, and preserves falsy JSON values", (t) => {
+    const { workDir, cache } = createRunnerFixture(t);
+    const externalDb = new DatabaseSync(join(workDir, "cache.sqlite"));
+    t.after(() => externalDb.close());
+
+    cache.saveStep("r1", "a1", "prompt-empty", "");
+    cache.saveStep("r1", "a1", "prompt-ws", "   \n  ");
+    const countRow = externalDb
+      .prepare("SELECT COUNT(*) AS cnt FROM workflow_steps")
+      .get() as { cnt: number };
+    assert.equal(countRow.cnt, 0);
+
+    // Empty write must NOT overwrite an existing valid cached step.
+    cache.saveStep("r1", "a1", "prompt-valid", { ok: true });
+    cache.saveStep("r2", "a1", "prompt-valid", "   ");
+    assert.deepEqual(cache.getCachedStep("a1", "prompt-valid"), {
+      hit: true,
+      value: { ok: true },
+    });
+
+    // Falsy JSON values (0, false, null, {}) must still round-trip as valid hits.
+    cache.saveStep("r1", "a1", "p-zero", 0);
+    cache.saveStep("r1", "a1", "p-false", false);
+    cache.saveStep("r1", "a1", "p-null", null);
+    cache.saveStep("r1", "a1", "p-obj", {});
+    assert.deepEqual(cache.getCachedStep("a1", "p-zero"), { hit: true, value: 0 });
+    assert.deepEqual(cache.getCachedStep("a1", "p-false"), { hit: true, value: false });
+    assert.deepEqual(cache.getCachedStep("a1", "p-null"), { hit: true, value: null });
+    assert.deepEqual(cache.getCachedStep("a1", "p-obj"), { hit: true, value: {} });
+
+    // Legacy poisoned rows (JSON empty string and raw whitespace) vs valid legacy raw text.
+    const insert = externalDb.prepare(
+      "INSERT INTO workflow_steps (run_id, agent_name, prompt_hash, prompt_text, result_json, model, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)"
+    );
+    insert.run("r-old", "legacy-agent", cache.hash("legacy-agent", "p-json-empty"), "p-json-empty", '""', "test/m", 1000);
+    insert.run("r-old", "legacy-agent", cache.hash("legacy-agent", "p-raw-ws"), "p-raw-ws", "   ", "test/m", 1000);
+    insert.run("r-old", "legacy-agent", cache.hash("legacy-agent", "p-raw-text"), "p-raw-text", "plain legacy text", "test/m", 1000);
+
+    assert.equal(cache.getCachedStep("legacy-agent", "p-json-empty"), null);
+    assert.equal(cache.getCachedStep("legacy-agent", "p-raw-ws"), null);
+    assert.deepEqual(cache.getCachedStep("legacy-agent", "p-raw-text"), {
+      hit: true,
+      value: "plain legacy text",
+    });
   });
 
   it("preserves string-typed JSON-like values in WorkflowCache and isolates deleteRun", (t) => {
@@ -1063,5 +1417,547 @@ describe("WorkflowRunner error handling, retries, cancellation, and cache safety
       cache.listRuns(10).map((r) => r.runId),
       ["r2"]
     );
+  });
+});
+
+describe("Agent tools async detach, abort immunity, and parent notification", () => {
+  function makeToolAgent(id: string, cwd: string) {
+    return {
+      id,
+      workspaceId: "ws-1",
+      parentAgentId: null,
+      provider: "codex",
+      cwd,
+      title: "Main",
+      background: false,
+      metadata: {},
+    };
+  }
+
+  it("waits the full waitMs before detaching without cancelling and notifies parent once idle", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    t.after(() => t.mock.timers.reset());
+
+    const { workDir, cache, runner } = createRunnerFixture(t);
+    const workerStarted = createDeferred();
+    const workerFinish = createDeferred();
+    const parentWaitStarted = createDeferred();
+    const parentTurnFinish = createDeferred();
+    const notifySent = createDeferred();
+    let parentStatus: "running" | "idle" = "running";
+    const observedRefIds: string[] = [];
+    const parentWaitTimeouts: Array<number | undefined> = [];
+    const parentMessages: string[] = [];
+    t.after(() => {
+      workerFinish.resolve();
+      parentTurnFinish.resolve();
+    });
+
+    const paseo = {
+      agents: {
+        ref(id: string) {
+          observedRefIds.push(id);
+          return {
+            timeline: {
+              async append() {
+                return { seq: 1, epoch: "e1" };
+              },
+            },
+            async refresh() {
+              return { agent: { id, status: parentStatus, archivedAt: null } };
+            },
+            async waitForFinish(ms?: number) {
+              parentWaitTimeouts.push(ms);
+              parentWaitStarted.resolve();
+              await parentTurnFinish.promise;
+              parentStatus = "idle";
+              return { status: "idle", final: { id, status: "idle", archivedAt: null } };
+            },
+            async send(text: string) {
+              parentMessages.push(text);
+              notifySent.resolve();
+            },
+          };
+        },
+        async create() {
+          return {
+            async send() {},
+            async waitForFinish() {
+              workerStarted.resolve();
+              await workerFinish.promise;
+              return { status: "idle", lastMessage: JSON.stringify({ done: true }) };
+            },
+            async archive() {
+              return {};
+            },
+          };
+        },
+      },
+    } as any;
+
+    const tools = createWorkflowAgentTools(
+      runner,
+      cache,
+      () => DEFAULT_WORKFLOW_SETTINGS
+    );
+    const runTool = tools.find((tool) => tool.name === "run_dynamic_workflow")!;
+    const ac = new AbortController();
+
+    let resolved = false;
+    const toolPromise = Promise.resolve(
+      runTool.execute(
+        {
+          title: "Long Async Pipeline",
+          subagentModel: "codex/gpt-6.1-sol",
+          waitMs: 25,
+          script: `return await agent("w1").ask("Do long work");`,
+        },
+        {
+          agent: makeToolAgent("parent-async", workDir),
+          paseo,
+          signal: ac.signal,
+        }
+      )
+    ).then((res) => {
+      resolved = true;
+      return res;
+    });
+
+    await workerStarted.promise;
+    t.mock.timers.tick(24);
+    await Promise.resolve();
+    assert.equal(resolved, false);
+
+    t.mock.timers.tick(1);
+    const toolRes = await toolPromise;
+
+    assert.equal(toolRes.isError, false);
+    assert.match(toolRes.text ?? "", /RUNNING IN BACKGROUND/);
+    const structured = toolRes.structuredContent as Record<string, any>;
+    assert.equal(structured.background, true);
+    assert.equal(structured.notifyOnFinish, true);
+    assert.equal(structured.status, "running");
+    assert.equal(runner.isRunning(structured.runId), true);
+
+    // Finish subagent while parent is still running its own turn.
+    workerFinish.resolve();
+
+    // Wait until notifier observes parent is busy and enters waitForFinish.
+    await parentWaitStarted.promise;
+    assert.equal(parentMessages.length, 0);
+
+    // Parent finishes its turn -> notification delivers without interrupting.
+    parentTurnFinish.resolve();
+    await notifySent.promise;
+
+    assert.ok(observedRefIds.length > 0);
+    assert.ok(observedRefIds.every((id) => id === "parent-async"));
+    assert.deepEqual(parentWaitTimeouts, [60_000]);
+    assert.equal(parentMessages.length, 1);
+    assert.match(parentMessages[0], /\[Dynamic Workflow Completed\] "Long Async Pipeline"/);
+    assert.ok(parentMessages[0].includes(structured.runId));
+    assert.match(parentMessages[0], /"done": true/);
+    assert.equal(runner.isRunning(structured.runId), false);
+    assert.equal(cache.getRun(structured.runId)?.status, "completed");
+  });
+
+  it("does not cancel a started workflow when tool AbortSignal fires during waitMs", async (t) => {
+    const { workDir, cache, runner } = createRunnerFixture(t);
+    const workerStarted = createDeferred();
+    const workerFinish = createDeferred();
+    const runCompleted = createDeferred();
+    let archived = 0;
+    let sendCalls = 0;
+    t.after(() => workerFinish.resolve());
+
+    const paseo = {
+      agents: {
+        ref() {
+          return {
+            timeline: {
+              async append(item: Record<string, any>) {
+                if (item.data?.status === "completed") {
+                  runCompleted.resolve();
+                }
+                return { seq: 1, epoch: "e1" };
+              },
+            },
+            async refresh() { return { agent: { status: "idle", archivedAt: null } }; },
+            async send() {
+              sendCalls++;
+            },
+          };
+        },
+        async create() {
+          return {
+            async send() {},
+            async waitForFinish() {
+              workerStarted.resolve();
+              await workerFinish.promise;
+              return { status: "idle", lastMessage: '"ok"' };
+            },
+            async archive() {
+              archived++;
+              return {};
+            },
+          };
+        },
+      },
+    } as any;
+
+    const tools = createWorkflowAgentTools(
+      runner,
+      cache,
+      () => DEFAULT_WORKFLOW_SETTINGS
+    );
+    const runTool = tools.find((tool) => tool.name === "run_dynamic_workflow")!;
+    const ac = new AbortController();
+
+    const execPromise = runTool.execute(
+      {
+        title: "Abort Resilient Run",
+        subagentModel: "codex/gpt-6.1-sol",
+        waitMs: 10_000,
+        notifyOnFinish: false,
+        script: `return await agent("w1").ask("Keep going");`,
+      },
+      {
+        agent: makeToolAgent("parent-abort", workDir),
+        paseo,
+        signal: ac.signal,
+      }
+    );
+
+    await workerStarted.promise;
+    ac.abort();
+
+    const toolRes = await execPromise;
+    assert.equal(toolRes.isError, false);
+    const structured = toolRes.structuredContent as Record<string, any>;
+    assert.equal(structured.background, true);
+    assert.equal(structured.notifyOnFinish, false);
+    assert.equal(archived, 0);
+    assert.equal(runner.isRunning(structured.runId), true);
+
+    // Workflow still finishes cleanly in background without notifying parent.
+    workerFinish.resolve();
+    await runCompleted.promise;
+    await new Promise<void>((r) => setImmediate(r));
+
+    assert.equal(runner.isRunning(structured.runId), false);
+    assert.equal(archived, 0);
+    assert.equal(sendCalls, 0);
+    assert.equal(cache.getRun(structured.runId)?.status, "completed");
+    assert.equal(cache.getRun(structured.runId)?.result, "ok");
+  });
+
+  it("notifies parent on detached failure, suppresses notification on cancel, and skips archived parents", async (t) => {
+    const { workDir, cache, runner } = createRunnerFixture(t);
+    const failMessages: string[] = [];
+    const failNotified = createDeferred();
+    const cancelWorkerStarted = createDeferred();
+    const cancelWorkerFinish = createDeferred();
+    let cancelSendCalls = 0;
+    let archivedSendCalls = 0;
+    const archivedDone = createDeferred();
+    t.after(() => cancelWorkerFinish.resolve());
+
+    const tools = createWorkflowAgentTools(
+      runner,
+      cache,
+      () => DEFAULT_WORKFLOW_SETTINGS
+    );
+    const runTool = tools.find((tool) => tool.name === "run_dynamic_workflow")!;
+    const cancelTool = tools.find((tool) => tool.name === "cancel_dynamic_workflow")!;
+
+    // 1. Detached failure notifies parent with [Dynamic Workflow Failed].
+    const failWorkerFinish = createDeferred();
+    t.after(() => failWorkerFinish.resolve());
+    const failPaseo = {
+      agents: {
+        ref() {
+          return {
+            timeline: { async append() { return { seq: 1, epoch: "e1" }; } },
+            async refresh() { return { agent: { status: "idle", archivedAt: null } }; },
+            async send(msg: string) {
+              failMessages.push(msg);
+              failNotified.resolve();
+            },
+          };
+        },
+        async create() {
+          return {
+            async send() {},
+            async waitForFinish() {
+              await failWorkerFinish.promise;
+              return { status: "timeout", final: null, error: null, lastMessage: null };
+            },
+            async archive() { return {}; },
+          };
+        },
+      },
+    } as any;
+
+    const failLaunch = await runTool.execute(
+      {
+        title: "Failing Background Run",
+        subagentModel: "codex/gpt-6.1-sol",
+        waitMs: 0,
+        script: `return await agent("f1").ask("Fail", { timeoutMs: 3000 });`,
+      },
+      { agent: makeToolAgent("parent-fail", workDir), paseo: failPaseo, signal: new AbortController().signal }
+    );
+    assert.equal(failLaunch.isError, false);
+    failWorkerFinish.resolve();
+    await failNotified.promise;
+    assert.equal(failMessages.length, 1);
+    assert.match(failMessages[0], /\[Dynamic Workflow Failed\] "Failing Background Run"/);
+    assert.match(failMessages[0], /timed out after 3\.0s/i);
+
+    // 2. Detached run cancelled by user must NOT send a completion notification.
+    const cancelPaseo = {
+      agents: {
+        ref() {
+          return {
+            timeline: { async append() { return { seq: 1, epoch: "e1" }; } },
+            async refresh() { return { agent: { status: "idle", archivedAt: null } }; },
+            async send() { cancelSendCalls++; },
+          };
+        },
+        async create() {
+          return {
+            async send() {},
+            async waitForFinish() {
+              cancelWorkerStarted.resolve();
+              await cancelWorkerFinish.promise;
+              return { status: "idle", lastMessage: "late" };
+            },
+            async archive() {
+              cancelWorkerFinish.resolve();
+              return {};
+            },
+          };
+        },
+      },
+    } as any;
+
+    const cancelLaunch = await runTool.execute(
+      {
+        title: "Cancelled Background Run",
+        subagentModel: "codex/gpt-6.1-sol",
+        waitMs: 0,
+        script: `return await agent("c1").ask("Cancel me");`,
+      },
+      { agent: makeToolAgent("parent-cancel", workDir), paseo: cancelPaseo, signal: new AbortController().signal }
+    );
+    const cancelRunId = (cancelLaunch.structuredContent as Record<string, any>).runId;
+    await cancelWorkerStarted.promise;
+    await cancelTool.execute(
+      { runId: cancelRunId },
+      { agent: makeToolAgent("parent-cancel", workDir), paseo: cancelPaseo, signal: new AbortController().signal }
+    );
+    await new Promise<void>((r) => setImmediate(r));
+    assert.equal(cancelSendCalls, 0);
+
+    // 3. Archived parent must NOT receive send().
+    const archivedWorkerFinish = createDeferred();
+    t.after(() => archivedWorkerFinish.resolve());
+    const archivedPaseo = {
+      agents: {
+        ref() {
+          return {
+            timeline: { async append() { return { seq: 1, epoch: "e1" }; } },
+            async refresh() {
+              archivedDone.resolve();
+              return { agent: { status: "idle", archivedAt: "2026-12-05T00:00:00Z" } };
+            },
+            async send() { archivedSendCalls++; },
+          };
+        },
+        async create() {
+          return {
+            async send() {},
+            async waitForFinish() {
+              await archivedWorkerFinish.promise;
+              return { status: "idle", lastMessage: '"done"' };
+            },
+            async archive() { return {}; },
+          };
+        },
+      },
+    } as any;
+
+    await runTool.execute(
+      {
+        title: "Archived Parent Run",
+        subagentModel: "codex/gpt-6.1-sol",
+        waitMs: 0,
+        script: `return await agent("a1").ask("Done");`,
+      },
+      { agent: makeToolAgent("parent-archived", workDir), paseo: archivedPaseo, signal: new AbortController().signal }
+    );
+    archivedWorkerFinish.resolve();
+    await archivedDone.promise;
+    await new Promise<void>((r) => setImmediate(r));
+    assert.equal(archivedSendCalls, 0);
+  });
+
+  it("handles pre-aborted signals, inline fast/syntax outcomes, and retry active-run conflict cleanly", async (t) => {
+    const { workDir, cache, runner } = createRunnerFixture(t);
+    const sentNotifications: string[] = [];
+    const { paseo: basePaseo, createdAgents } = createMockPaseo();
+    const paseo = {
+      agents: {
+        ...basePaseo.agents,
+        ref(id: string) {
+          return {
+            ...basePaseo.agents.ref(id),
+            async refresh() {
+              return { agent: { id, status: "idle", archivedAt: null } };
+            },
+            async send(msg: string) {
+              sentNotifications.push(msg);
+            },
+          };
+        },
+      },
+    } as any;
+
+    const tools = createWorkflowAgentTools(
+      runner,
+      cache,
+      () => DEFAULT_WORKFLOW_SETTINGS
+    );
+    const runTool = tools.find((tool) => tool.name === "run_dynamic_workflow")!;
+    const retryTool = tools.find((tool) => tool.name === "retry_dynamic_workflow_agent")!;
+    const toolAgent = makeToolAgent("parent-fast", workDir);
+
+    // Pre-aborted signals must fail before launching anything.
+    const preAborted = new AbortController();
+    preAborted.abort();
+    const preRunRes = await runTool.execute(
+      { subagentModel: "codex/gpt-6.1-sol", script: `return 1;` },
+      { agent: toolAgent, paseo, signal: preAborted.signal }
+    );
+    assert.equal(preRunRes.isError, true);
+    assert.match(preRunRes.text ?? "", /cancelled before start/i);
+    assert.equal(cache.listRuns(10).length, 0);
+
+    const preRetryRes = await retryTool.execute(
+      { runId: "dwf-any" },
+      { agent: toolAgent, paseo, signal: preAborted.signal }
+    );
+    assert.equal(preRetryRes.isError, true);
+    assert.match(preRetryRes.text ?? "", /cancelled before start/i);
+
+    // Fast workflow completes inline with zero duplicate notifications.
+    const fastRes = await runTool.execute(
+      {
+        title: "Fast Check",
+        subagentModel: "codex/gpt-6.1-sol",
+        waitMs: 5_000,
+        script: `return await agent("fast").ask("Quick");`,
+      },
+      { agent: toolAgent, paseo, signal: new AbortController().signal }
+    );
+    await new Promise<void>((r) => setImmediate(r));
+    assert.equal(fastRes.isError, false);
+    assert.match(fastRes.text ?? "", /COMPLETED/);
+    const fastStructured = fastRes.structuredContent as Record<string, any>;
+    assert.equal(fastStructured.status, "completed");
+    assert.equal(fastStructured.background, undefined);
+    assert.equal(fastStructured.result?.agent, "[WF] fast");
+    assert.equal(createdAgents[0]?.config?.provider, "codex/gpt-6.1-sol");
+    assert.equal(sentNotifications.length, 0);
+
+    // Syntax error returns synchronously even when waitMs === 0!
+    const syntaxRes = await runTool.execute(
+      {
+        title: "Broken Syntax",
+        subagentModel: "codex/gpt-6.1-sol",
+        waitMs: 0,
+        script: "const bad = \\`oops;",
+      },
+      { agent: toolAgent, paseo, signal: new AbortController().signal }
+    );
+    await new Promise<void>((r) => setImmediate(r));
+    assert.equal(syntaxRes.isError, true);
+    assert.match(syntaxRes.text ?? "", /FAILED/);
+    const syntaxStructured = syntaxRes.structuredContent as Record<string, any>;
+    assert.equal(syntaxStructured.status, "failed");
+    assert.equal(syntaxStructured.background, undefined);
+    assert.match(
+      syntaxStructured.error ?? "",
+      /unterminated|unexpected|invalid|syntax/i
+    );
+    assert.equal(runner.isRunning(syntaxStructured.runId), false);
+    assert.equal(sentNotifications.length, 0);
+
+    // Unknown runId on retry returns error result cleanly.
+    const missingRetry = await retryTool.execute(
+      { runId: "dwf-does-not-exist" },
+      { agent: toolAgent, paseo, signal: new AbortController().signal }
+    );
+    assert.equal(missingRetry.isError, true);
+    assert.match(
+      missingRetry.text ?? "",
+      /original input for run 'dwf-does-not-exist' not found/i
+    );
+
+    // Retrying an active run rejects without invalidating cached steps.
+    const activeWorkerStarted = createDeferred();
+    const activeWorkerFinish = createDeferred();
+    const activeDone = createDeferred();
+    t.after(() => activeWorkerFinish.resolve());
+    const slowPaseo = {
+      agents: {
+        ref() {
+          return {
+            timeline: {
+              async append(item: Record<string, any>) {
+                if (item.data?.status === "completed") activeDone.resolve();
+                return { seq: 1, epoch: "e1" };
+              },
+            },
+          };
+        },
+        async create() {
+          return {
+            async send() {},
+            async waitForFinish() {
+              activeWorkerStarted.resolve();
+              await activeWorkerFinish.promise;
+              return { status: "idle", lastMessage: '"done"' };
+            },
+            async archive() { return {}; },
+          };
+        },
+      },
+    } as any;
+
+    const activeLaunch = await runTool.execute(
+      {
+        title: "Active Run",
+        subagentModel: "codex/gpt-6.1-sol",
+        waitMs: 0,
+        notifyOnFinish: false,
+        script: `return await agent("busy").ask("Work");`,
+      },
+      { agent: toolAgent, paseo: slowPaseo, signal: new AbortController().signal }
+    );
+    const activeRunId = (activeLaunch.structuredContent as Record<string, any>).runId;
+    await activeWorkerStarted.promise;
+
+    const conflictRetry = await retryTool.execute(
+      { runId: activeRunId, agentName: "fast" },
+      { agent: toolAgent, paseo: slowPaseo, signal: new AbortController().signal }
+    );
+    assert.equal(conflictRetry.isError, true);
+    assert.match(conflictRetry.text ?? "", /already running/i);
+    assert.notEqual(cache.getCachedStep("fast", "Quick"), null);
+
+    activeWorkerFinish.resolve();
+    await activeDone.promise;
+    await new Promise<void>((r) => setImmediate(r));
   });
 });
