@@ -22,7 +22,66 @@ import {
 } from "./theme";
 
 export type StageViewMode = "lanes" | "list";
-export type DependencyHighlight = "selected" | "upstream" | "downstream" | "dimmed" | "none";
+export type DependencyHighlight =
+  | "selected"
+  | "upstream"
+  | "downstream"
+  | "sameAgent"
+  | "dimmed"
+  | "none";
+
+/** Where a worker sits in the sequence of stages that reuse the same agent. */
+export interface AgentReuse {
+  /** 1-based position among all stages that use this agent. */
+  index: number;
+  /** Number of stages that use this agent. */
+  total: number;
+  /** Title of the previous stage that used this agent, if any. */
+  previousPhase?: string;
+}
+
+/**
+ * Detects agents used by more than one stage. Keyed by `${phaseIdx}:${workerIdx}`;
+ * agents used in a single stage have no entry.
+ */
+export function computeAgentReuse(
+  phases: readonly WorkflowPhase[]
+): Map<string, AgentReuse> {
+  const byName = new Map<string, Array<{ key: string; phase: string }>>();
+  phases.forEach((phase, pIdx) => {
+    (phase.workers ?? []).forEach((worker, wIdx) => {
+      const list = byName.get(worker.name) ?? [];
+      list.push({ key: `${pIdx}:${wIdx}`, phase: phase.title });
+      byName.set(worker.name, list);
+    });
+  });
+
+  const result = new Map<string, AgentReuse>();
+  for (const uses of byName.values()) {
+    if (uses.length < 2) continue;
+    uses.forEach((use, i) => {
+      result.set(use.key, {
+        index: i + 1,
+        total: uses.length,
+        previousPhase: i > 0 ? uses[i - 1].phase : undefined,
+      });
+    });
+  }
+  return result;
+}
+
+function countReusedWorkers(
+  reuse: ReadonlyMap<string, AgentReuse>,
+  phaseIdx: number,
+  workerCount: number
+): number {
+  let count = 0;
+  for (let w = 0; w < workerCount; w++) {
+    const entry = reuse.get(`${phaseIdx}:${w}`);
+    if (entry && entry.index > 1) count++;
+  }
+  return count;
+}
 
 export function formatElapsed(startedAt?: number, completedAt?: number): string {
   if (!startedAt) return "";
@@ -389,6 +448,7 @@ export function WorkerTile({
   disabled,
   highlight = "none",
   fillRow = true,
+  reuse,
   onSelect,
   onRetryAgent,
 }: {
@@ -397,6 +457,7 @@ export function WorkerTile({
   disabled?: boolean;
   highlight?: DependencyHighlight;
   fillRow?: boolean;
+  reuse?: AgentReuse;
   onSelect?: () => void;
   onRetryAgent?: (agentName: string) => void;
 }) {
@@ -426,7 +487,9 @@ export function WorkerTile({
   const borderColor =
     highlight === "selected"
       ? c.accent
-      : highlight === "upstream" || highlight === "downstream"
+      : highlight === "sameAgent"
+        ? withAlpha(c.accent, 0.6)
+        : highlight === "upstream" || highlight === "downstream"
         ? statusTextColor(c, "running")
         : isRunning
           ? withAlpha(fg, 0.45)
@@ -531,6 +594,8 @@ export function WorkerTile({
 
       {highlight === "upstream" ||
       highlight === "downstream" ||
+      highlight === "sameAgent" ||
+      reuse ||
       worker.model ||
       worker.worktree ||
       (worker.dependsOn && worker.dependsOn.length > 0) ? (
@@ -554,6 +619,21 @@ export function WorkerTile({
               theme={theme}
               label="downstream"
               tone={statusTextColor(c, "running")}
+            />
+          ) : null}
+          {highlight === "sameAgent" ? (
+            <MetaChip theme={theme} label="same agent" tone={c.accent} />
+          ) : null}
+          {reuse ? (
+            <MetaChip
+              theme={theme}
+              icon={reuse.index > 1 ? "RotateCw" : undefined}
+              label={
+                reuse.index > 1
+                  ? `#${reuse.index}/${reuse.total}${reuse.previousPhase ? ` after ${reuse.previousPhase}` : ""}`
+                  : `#1/${reuse.total} reused later`
+              }
+              tone={reuse.index > 1 ? c.accent : undefined}
             />
           ) : null}
           {worker.model ? <MetaChip theme={theme} label={worker.model} /> : null}
@@ -896,6 +976,8 @@ export function StageSwimlanes({
     () => computeDependencyRelation(phases, selectedWorkerKey),
     [phases, selectedWorkerKey]
   );
+  const agentReuse = useMemo(() => computeAgentReuse(phases), [phases]);
+  const selectedAgentName = depState.selectedWorker?.name ?? null;
 
   if (phases.length === 0) {
     return (
@@ -951,6 +1033,14 @@ export function StageSwimlanes({
             {depState.selectedWorker.dependsOn?.length ?? 0} upstream
             {" · "}
             {depState.downstreamKeys.size > 0 ? "linked downstream" : "leaf node"}
+            {selectedAgentName
+              ? (() => {
+                  const stages = phases.filter((p) =>
+                    (p.workers ?? []).some((w) => w.name === selectedAgentName)
+                  ).length;
+                  return stages > 1 ? ` · reused in ${stages} stages` : "";
+                })()
+              : ""}
           </Text>
           <Pressable
             accessibilityRole="button"
@@ -984,6 +1074,7 @@ export function StageSwimlanes({
           const fg = statusTextColor(c, pStatus);
           const workers = phase.workers ?? [];
           const activeCount = workers.filter((w) => w.status === "running").length;
+          const reusedCount = countReusedWorkers(agentReuse, idx, workers.length);
           const isLast = idx === phases.length - 1;
 
           const nextPhase = !isLast ? phases[idx + 1] : null;
@@ -1112,7 +1203,7 @@ export function StageSwimlanes({
                       ]}
                     >
                       {workers.length > 0
-                        ? `${workers.length} worker${workers.length === 1 ? "" : "s"}${activeCount > 0 ? ` · ${activeCount} active` : ""}`
+                        ? `${workers.length} worker${workers.length === 1 ? "" : "s"}${activeCount > 0 ? ` · ${activeCount} active` : ""}${reusedCount > 0 ? ` · ${reusedCount} reused` : ""}`
                         : phase.gate
                           ? "Shell gate"
                           : statusLabel(pStatus)}
@@ -1131,6 +1222,11 @@ export function StageSwimlanes({
                     if (selectedWorkerKey) {
                       if (keys.includes(selectedWorkerKey)) {
                         highlight = "selected";
+                      } else if (
+                        selectedAgentName &&
+                        worker.name === selectedAgentName
+                      ) {
+                        highlight = "sameAgent";
                       } else if (keys.some((k) => depState.upstreamKeys.has(k))) {
                         highlight = "upstream";
                       } else if (keys.some((k) => depState.downstreamKeys.has(k))) {
@@ -1147,6 +1243,7 @@ export function StageSwimlanes({
                         worker={worker}
                         fillRow={false}
                         highlight={highlight}
+                        reuse={agentReuse.get(`${idx}:${wIdx}`)}
                         disabled={disabled}
                         onSelect={() =>
                           setSelectedWorkerKey((prev) =>
@@ -1249,6 +1346,8 @@ export function StagePipeline({
     setToggled({});
   }, [resetKey]);
 
+  const agentReuse = useMemo(() => computeAgentReuse(phases), [phases]);
+
   if (phases.length === 0) {
     return (
       <View
@@ -1281,6 +1380,8 @@ export function StagePipeline({
         const workers = phase.workers ?? [];
         const activeCount = workers.filter((w) => w.status === "running").length;
         const cachedCount = workers.filter((w) => w.status === "cached").length;
+        const reusedCount = countReusedWorkers(agentReuse, idx, workers.length);
+        const perRow = compact || workers.length === 1 ? 1 : 2;
         const isLast = idx === phases.length - 1;
 
         const defaultOpen =
@@ -1301,6 +1402,9 @@ export function StagePipeline({
           summaryParts.push(`${activeCount} active`);
         } else if (cachedCount > 0 && cachedCount === workers.length) {
           summaryParts.push("all cached");
+        }
+        if (reusedCount > 0) {
+          summaryParts.push(`${reusedCount} reused`);
         }
         if (phase.rounds && phase.rounds > 1) {
           summaryParts.push(`Round ${phase.rounds}`);
@@ -1442,7 +1546,7 @@ export function StagePipeline({
                 >
                   {workers.length > 0 ? (
                     <View style={{ gap: 8 }}>
-                      {chunkRows(workers, compact || workers.length === 1 ? 1 : 2).map(
+                      {chunkRows(workers, perRow).map(
                         (row, rowIdx) => (
                           <View
                             key={rowIdx}
@@ -1457,6 +1561,7 @@ export function StagePipeline({
                                 theme={theme}
                                 worker={worker}
                                 disabled={disabled}
+                                reuse={agentReuse.get(`${idx}:${rowIdx * perRow + wIdx}`)}
                                 onRetryAgent={onRetryAgent}
                               />
                             ))}
