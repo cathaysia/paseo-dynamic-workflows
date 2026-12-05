@@ -32,6 +32,7 @@
     "@storybook/react": "^10.6.2",
     "@storybook/react-vite": "^10.6.2",
     "@tanstack/react-query": "^5.90.11",
+    "@types/fs-extra": "^11.0.4",
     "@types/node": "^22.10.0",
     "@types/react": "~19.2.0",
     "@vitejs/plugin-react": "^6.1.2",
@@ -43,5 +44,8 @@
     "typescript": "^5.9.3",
     "vite": "^8.3.4",
     "zod": "^4.4.3"
+  },
+  "dependencies": {
+    "zx": "^8.8.5"
   }
 }

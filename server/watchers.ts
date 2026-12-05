@@ -1,5 +1,6 @@
 import type { PaseoAgent } from "@getpaseo/client";
 import type { PluginSubscriptionContext } from "@getpaseo/plugin/server";
+import { unrefTimer } from "./timers.ts";
 import {
   sortWorkflowRunsForDisplay,
   summarizeAgentWorkflows,
@@ -101,7 +102,7 @@ export function createWorkflowSummariesSubscriptionHandler(
         debounceTimer = null;
         void flush();
       }, COALESCE_DEBOUNCE_MS);
-      debounceTimer.unref?.();
+      unrefTimer(debounceTimer);
     };
 
     const listResult = await context.paseo.agents.list({
@@ -214,7 +215,7 @@ export function createAgentWorkflowsSubscriptionHandler(cache: WorkflowCache) {
         debounceTimer = null;
         void flush();
       }, COALESCE_DEBOUNCE_MS);
-      debounceTimer.unref?.();
+      unrefTimer(debounceTimer);
     };
 
     const unsubscribeCache = cache.subscribe((change) => {

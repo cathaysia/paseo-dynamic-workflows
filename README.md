@@ -135,9 +135,9 @@ Run it directly in Paseo via slash command:
 |---|---|
 | `agent(name, options)` | Creates or references a subagent. Options support `provider`, `system`, and `isolation: "worktree"`. |
 | `agent.ask<T>(prompt)` | Sends prompt to subagent, parses JSON or text into type `<T>`, and caches result. |
-| `world.run(cmd, args, opts)` | Runs local shell command; returns `{ exitCode, stdout, stderr }`. |
-| `files.glob(pattern)` | Finds workspace files matching glob pattern. |
-| `files.grep(pattern, filePattern)` | Searches workspace files for pattern with line citations. |
+| `world.run(cmd, args, opts)` | Runs a direct executable without a shell (supports `cwd`, `env`, `timeoutMs`, `input` stdin); rejects bash/shell scripts and oversized argv. |
+| `zx(async ({ $, cd, YAML, fetch, retry, sleep, fs }) => ...)` | Runs an isolated scoped `zx` block with local `cd`/`cwd`/`env` (never mutates host `process.cwd()`), single-line guarded `$`, `YAML`, `fetch`, `retry`, `sleep`, and scoped `fs`/`glob`. |
+| `files.glob(pattern)` / `grep` / `read` / `write` | Workspace file discovery, grep, and UTF-8 read/write helpers. |
 | `phase(title)` | Updates the current phase in timeline and telemetry. |
 | `report(data)` | Emits structured live data for telemetry and UI. |
 | `log(message)` | Prints runtime debug information. |

@@ -19,6 +19,7 @@ Invoke `run_dynamic_workflow` automatically when ANY of these conditions hold:
 
 ### When NOT to Use
 - Simple questions, explanations, reading 1-2 files, or small 1-3 file edits that complete cleanly in a single turn.
+- Pure imperative ops / CLI scripts with zero `agent().ask()` calls (`live=0`). Run those directly in your session or delegate to a subagent instead of stuffing a long runbook into `run_dynamic_workflow`.
 
 ## Available Agent Tools
 
@@ -50,10 +51,28 @@ The scripts below assume this explicit tool-level default. When running a script
 - `phase(title)` or `await phase(title, async () => ...)`: Marks a stage in Paseo's swimlane pipeline. Scoped `phase(title, fn)` lets stages overlap and stream per-item downstream work without waiting for the entire upstream stage to finish.
 - `agent(name?, systemOrConfig?)`: Creates or reuses a subagent (`{ provider?, system?, isolation?: "worktree" | "local", dependsOn?: string[] }`).
 - `agent.ask<T>(prompt, { timeoutMs?, retries?, dependsOn? })`: Queries a subagent (default `timeoutMs`: 10 minutes), parses JSON or text into `<T>`, caches non-empty completed results by `(agentName, promptHash)`, and fails explicitly on error, timeout, or permission wait.
-- `world.run(command, args, { cwd?, env?, timeoutMs? })`: Runs a shell command, returns `{ exitCode, stdout, stderr }`, and attaches a deterministic gate badge to the active phase.
-- `files.glob(pattern)` / `files.grep(pattern, filePattern?)`: Discovers workspace files and line matches.
+- `world.run(command, args, { cwd?, env?, timeoutMs?, input? })`: Runs a direct executable without a shell (optional stdin via `input`), returns `{ exitCode, stdout, stderr }`, and attaches a deterministic gate badge to the active phase.
+- `zx(async ({ $, cd, YAML, fetch, retry, sleep, fs, glob, path }) => ..., { cwd?, env?, timeoutMs? })`: Runs an isolated scoped `zx` block (also supports namespace style `` zx(async (s) => { s.cd('/tmp'); await s.$`git branch --show-current`; }) ``). Each `zx()` call owns an independent `cwd`/`env` scope without mutating host `process.cwd()` or interfering with parallel steps.
+- `files.glob(pattern)` / `files.grep(pattern, filePattern?)` / `files.read(path)` / `files.write(path, content)`: Discovers workspace files and reads/writes UTF-8 files.
+- Native `fetch`, `URL`, `URLSearchParams`, `AbortController`, `sleep(ms)`, and `zx.YAML`: Built directly into the sandbox — no `curl` or `python3 -c` needed.
 - `report(data)` / `log(message)`: Emits structured telemetry entries.
 - `artifact.markdown(name, content, { title? })`: Writes a markdown deliverable under `.paseo/artifacts/`.
+
+---
+
+## Forbidden in Workflow Scripts: No Bash, No Shell Scripts, No Escaping Hell
+
+The workflow runtime enforces strict guardrails to eliminate multi-layer quote escaping (`JSON -> TS -> bash -c -> kubectl/jq/python`):
+
+- **NEVER** call `bash`, `sh`, `zsh`, `dash`, `fish`, `cmd`, `powershell`, `pwsh`, or `.sh`/`.ps1`/`.bat` scripts in `world.run()` or `zx` `$`. They are rejected immediately at runtime.
+- **NEVER** put multiline scripts, command chaining (`;`, `&&`, `||`), heredocs (`<<EOF`), command substitutions (`$(...)` / backticks), background `&` jobs, or multiline/oversized inline scripts (`python3 -c`, `ruby -e`, `node -e`) in `world.run()` or `$`. Command and argument lengths are capped.
+- **Scope note**: These restrictions apply to the **workflow orchestration script itself** — workflow subagents still use their normal coding and terminal tools to complete their assigned steps.
+- **Use TypeScript + scoped `zx()` instead**:
+  - Replace `bash -c "cd /tmp && git ..."` with `` zx(async ({ $, cd }) => { cd('/tmp'); const b = await $`git branch --show-current`; return b.stdout.trim(); }) ``.
+  - Replace `kubectl ... -o jsonpath='...'` / `jq` with `` const pods = JSON.parse((await $`kubectl -n ${ns} get pods -o json`).stdout) ``.
+  - Replace `python3 -c 'import yaml ...'` with `YAML.parse(await fs.readFile('deploy.yaml', 'utf-8'))`.
+  - Replace `curl` + retry loops with `await retry(5, '1s', () => fetch(url, { headers }))`.
+  - Replace `cat <<EOF | kubectl apply -f -` with `` await $({ input: manifest })`kubectl apply --server-side -f -` `` or `await world.run("kubectl", ["apply", "--server-side", "-f", "-"], { input: manifest })`.
 
 ---
 

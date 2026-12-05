@@ -1,6 +1,6 @@
 import type { PaseoAgentHandle, PaseoApi } from "@getpaseo/client";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { execFile } from "node:child_process";
+import { execFile, spawn, type ChildProcess } from "node:child_process";
 import {
   existsSync,
   mkdirSync,
@@ -9,9 +9,10 @@ import {
   writeFileSync,
 } from "node:fs";
 import * as nodeModule from "node:module";
-import { basename, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import vm from "node:vm";
+import { unrefTimer } from "../timers.ts";
 import type { WorkflowTimelineData } from "../../shared/timeline.ts";
 import type {
   WorkflowPhase,
@@ -25,6 +26,7 @@ import {
   WORKFLOW_SUBAGENT_ROLE,
 } from "../prompt.ts";
 import { WorkflowCache } from "./cache.ts";
+import { assertWorldRunAllowed } from "./guardrails.ts";
 import { ConcurrencyLimiter } from "./limiter.ts";
 import type {
   AgentConfig,
@@ -36,9 +38,163 @@ import type {
   WorldContext,
   WorldRunOptions,
   WorldRunResult,
+  ZxRunner,
 } from "./types.ts";
+import {
+  createCancellableFetch,
+  createCancellableSleep,
+  createZxRunner,
+} from "./zx-scope.ts";
 
 const execFileAsync = promisify(execFile);
+const WORLD_RUN_MAX_BUFFER = 10 * 1024 * 1024;
+
+function killProcessGroup(child: ChildProcess, signal: NodeJS.Signals): void {
+  if (!child.pid) return;
+  try {
+    if (process.platform !== "win32") {
+      process.kill(-child.pid, signal);
+      return;
+    }
+  } catch {
+    // Fall back to direct child kill when process group already exited.
+  }
+  try {
+    child.kill(signal);
+  } catch {
+    // Ignore already-exited child.
+  }
+}
+
+async function execCommandWithOptions(
+  command: string,
+  args: string[],
+  options: {
+    cwd: string;
+    env: NodeJS.ProcessEnv;
+    timeoutMs: number;
+    input?: string;
+    signal: AbortSignal;
+  }
+): Promise<WorldRunResult & { aborted: boolean }> {
+  if (options.signal.aborted) {
+    return {
+      exitCode: 130,
+      stdout: "",
+      stderr: "Workflow cancelled by user",
+      aborted: true,
+    };
+  }
+
+  return await new Promise((resolveRun) => {
+    const child = spawn(command, args, {
+      cwd: options.cwd,
+      env: options.env,
+      stdio: ["pipe", "pipe", "pipe"],
+      detached: process.platform !== "win32",
+    });
+
+    const stdoutChunks: Buffer[] = [];
+    const stderrChunks: Buffer[] = [];
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
+    let settled = false;
+    let timedOut = false;
+    let overflowed = false;
+    let aborted = false;
+    let forceKillTimer: ReturnType<typeof setTimeout> | undefined;
+
+    const terminate = () => {
+      killProcessGroup(child, "SIGTERM");
+      if (!forceKillTimer) {
+        forceKillTimer = setTimeout(() => {
+          killProcessGroup(child, "SIGKILL");
+        }, 1_500);
+        unrefTimer(forceKillTimer);
+      }
+    };
+
+    const finish = (exitCode: number, extraError?: string) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeoutTimer);
+      if (forceKillTimer) clearTimeout(forceKillTimer);
+      options.signal.removeEventListener("abort", onAbort);
+
+      const outText = Buffer.concat(stdoutChunks).toString("utf-8");
+      const rawErrText = Buffer.concat(stderrChunks).toString("utf-8");
+      const errText = rawErrText || extraError || "";
+      resolveRun({ exitCode, stdout: outText, stderr: errText, aborted });
+    };
+
+    const onAbort = () => {
+      aborted = true;
+      terminate();
+    };
+
+    const timeoutTimer = setTimeout(() => {
+      timedOut = true;
+      terminate();
+    }, options.timeoutMs);
+    unrefTimer(timeoutTimer);
+
+    options.signal.addEventListener("abort", onAbort, { once: true });
+
+    child.stdout?.on("data", (chunk: Buffer) => {
+      if (overflowed) return;
+      stdoutBytes += chunk.length;
+      if (stdoutBytes > WORLD_RUN_MAX_BUFFER) {
+        overflowed = true;
+        terminate();
+        return;
+      }
+      stdoutChunks.push(chunk);
+    });
+
+    child.stderr?.on("data", (chunk: Buffer) => {
+      if (overflowed) return;
+      stderrBytes += chunk.length;
+      if (stderrBytes > WORLD_RUN_MAX_BUFFER) {
+        overflowed = true;
+        terminate();
+        return;
+      }
+      stderrChunks.push(chunk);
+    });
+
+    child.stdin?.on("error", () => {
+      // Ignore EPIPE when child exits before consuming stdin.
+    });
+    if (options.input !== undefined) {
+      child.stdin?.end(options.input);
+    } else {
+      child.stdin?.end();
+    }
+
+    child.on("error", (err) => {
+      finish(1, err.message || String(err));
+    });
+
+    child.on("close", (code) => {
+      if (aborted) {
+        finish(130, "Workflow cancelled by user");
+        return;
+      }
+      if (overflowed) {
+        finish(1, `Command output exceeded maxBuffer (${WORLD_RUN_MAX_BUFFER} bytes).`);
+        return;
+      }
+      if (timedOut) {
+        finish(
+          124,
+          `Command '${command}' timed out after ${formatDuration(options.timeoutMs)}.`
+        );
+        return;
+      }
+      finish(typeof code === "number" ? code : 1);
+    });
+  });
+}
 
 export function transpileWorkflowScript(source: string): string {
   const wrapped = `(async () => {\n${source}\n})()`;
@@ -183,6 +339,7 @@ export class WorkflowRunner {
     string,
     {
       agentHandles: Map<string, PaseoAgentHandle>;
+      abortController: AbortController;
       cancelled: boolean;
       status: WorkflowRunStatus;
     }
@@ -200,6 +357,7 @@ export class WorkflowRunner {
     const active = this.activeRuns.get(runId);
     if (active) {
       active.cancelled = true;
+      active.abortController.abort(new Error("Workflow cancelled by user"));
       active.status.status = "cancelled";
       active.status.error = "Workflow cancelled by user";
       active.status.completedAt = Date.now();
@@ -289,7 +447,14 @@ export class WorkflowRunner {
       startedAt: Date.now(),
     };
 
-    const activeRunState = { agentHandles, cancelled: false, status };
+    const runAbortController = new AbortController();
+    let runSettled = false;
+    const activeRunState = {
+      agentHandles,
+      abortController: runAbortController,
+      cancelled: false,
+      status,
+    };
     this.activeRuns.set(runId, activeRunState);
 
     let timelineChain: Promise<void> = Promise.resolve();
@@ -690,6 +855,39 @@ export class WorkflowRunner {
       };
     };
 
+    const recordGateStart = (
+      targetPhase: WorkflowPhase,
+      displayCommand: string
+    ) => {
+      if (runSettled || activeRunState.cancelled) return;
+      targetPhase.gate = {
+        command: displayCommand,
+        exitCode: 0,
+        status: "running",
+      };
+      refreshPhaseStatus(targetPhase);
+      updateCurrentPhaseLabel();
+      persistAndSync();
+    };
+
+    const recordGateFinish = (
+      targetPhase: WorkflowPhase,
+      displayCommand: string,
+      exitCode: number,
+      output: string
+    ) => {
+      if (runSettled) return;
+      targetPhase.gate = {
+        command: displayCommand,
+        exitCode,
+        status: exitCode === 0 ? "passed" : "failed",
+        output: tailOutput(output),
+      };
+      refreshPhaseStatus(targetPhase);
+      updateCurrentPhaseLabel();
+      persistAndSync();
+    };
+
     const createWorldInPhase = (boundPhase?: WorkflowPhase): WorldContext => ({
       async run(
         command: string,
@@ -700,67 +898,81 @@ export class WorkflowRunner {
           throw new Error("Workflow cancelled by user");
         }
         const currentPhase = boundPhase ?? ensureActivePhase("Deterministic Gate");
-        const displayCommand = [command, ...args].join(" ");
-        currentPhase.gate = {
-          command: displayCommand,
-          exitCode: 0,
-          status: "running",
-        };
-        refreshPhaseStatus(currentPhase);
-        updateCurrentPhaseLabel();
-        persistAndSync();
+        const displayCommand = [command, ...args].join(" ").trim();
+
+        try {
+          assertWorldRunAllowed(command, args);
+        } catch (err: unknown) {
+          const message = err instanceof Error ? err.message : String(err);
+          recordGateFinish(currentPhase, displayCommand || command, 126, message);
+          throw err;
+        }
+
+        recordGateStart(currentPhase, displayCommand);
 
         const cwd = options.cwd ? resolve(input.cwd, options.cwd) : input.cwd;
-        try {
-          const { stdout, stderr } = await execFileAsync(command, args, {
-            cwd,
-            env: { ...process.env, ...options.env },
-            timeout: options.timeoutMs || 120_000,
-            maxBuffer: 10 * 1024 * 1024,
-          });
-          const outText = stdout.toString();
-          const errText = stderr.toString();
-          currentPhase.gate = {
-            command: displayCommand,
-            exitCode: 0,
-            status: "passed",
-            output: tailOutput(outText || errText),
-          };
-          refreshPhaseStatus(currentPhase);
-          updateCurrentPhaseLabel();
-          persistAndSync();
-          return { exitCode: 0, stdout: outText, stderr: errText };
-        } catch (err: any) {
-          const exitCode =
-            typeof err.code === "number"
-              ? err.code
-              : typeof err.status === "number"
-                ? err.status
-                : 1;
-          const outText = err.stdout ? err.stdout.toString() : "";
-          const errText = err.stderr
-            ? err.stderr.toString()
-            : err.message || String(err);
-          currentPhase.gate = {
-            command: displayCommand,
-            exitCode,
-            status: "failed",
-            output: tailOutput(errText || outText),
-          };
-          refreshPhaseStatus(currentPhase);
-          updateCurrentPhaseLabel();
-          persistAndSync();
-          return {
-            exitCode,
-            stdout: outText,
-            stderr: errText,
-          };
+        const timeoutMs =
+          typeof options.timeoutMs === "number" &&
+          Number.isFinite(options.timeoutMs) &&
+          options.timeoutMs > 0
+            ? options.timeoutMs
+            : 120_000;
+
+        const execResult = await execCommandWithOptions(command, args, {
+          cwd,
+          env: { ...process.env, ...options.env },
+          timeoutMs,
+          input: options.input,
+          signal: runAbortController.signal,
+        });
+
+        if (execResult.aborted || activeRunState.cancelled) {
+          recordGateFinish(
+            currentPhase,
+            displayCommand,
+            execResult.exitCode,
+            execResult.stderr || "Workflow cancelled by user"
+          );
+          throw new Error("Workflow cancelled by user");
         }
+
+        recordGateFinish(
+          currentPhase,
+          displayCommand,
+          execResult.exitCode,
+          execResult.exitCode === 0
+            ? execResult.stdout || execResult.stderr
+            : execResult.stderr || execResult.stdout
+        );
+
+        return {
+          exitCode: execResult.exitCode,
+          stdout: execResult.stdout,
+          stderr: execResult.stderr,
+        };
       },
     });
 
+    const createZxInPhase = (boundPhase?: WorkflowPhase): ZxRunner =>
+      createZxRunner({
+        baseCwd: input.cwd,
+        signal: runAbortController.signal,
+        isCancelled: () => activeRunState.cancelled,
+        recordGateStart: (displayCommand) => {
+          const currentPhase =
+            boundPhase ?? ensureActivePhase("Deterministic Gate");
+          recordGateStart(currentPhase, displayCommand);
+        },
+        recordGateFinish: (displayCommand, exitCode, output) => {
+          const currentPhase =
+            boundPhase ?? ensureActivePhase("Deterministic Gate");
+          recordGateFinish(currentPhase, displayCommand, exitCode, output);
+        },
+      });
+
     const agent = createAgentInPhase();
     const world = createWorldInPhase();
+    const zx = createZxInPhase();
 
     function phase(title: string): void;
     function phase<T>(
@@ -785,6 +997,7 @@ export class WorkflowRunner {
         const stageCtx: PhaseScopeContext = {
           agent: createAgentInPhase(targetPhase),
           world: createWorldInPhase(targetPhase),
+          zx: createZxInPhase(targetPhase),
         };
 
         return phaseStorage.run(targetPhase, async () => {
@@ -886,6 +1099,27 @@ export class WorkflowRunner {
           return [];
         }
       },
+
+      async read(filePath: string, options = {}): Promise<string> {
+        const root = options.cwd ? resolve(input.cwd, options.cwd) : input.cwd;
+        const target = resolve(root, filePath);
+        return readFileSync(target, "utf-8");
+      },
+
+      async write(
+        filePath: string,
+        content: string,
+        options = {}
+      ): Promise<string> {
+        const root = options.cwd ? resolve(input.cwd, options.cwd) : input.cwd;
+        const target = resolve(root, filePath);
+        const parentDir = dirname(target);
+        if (!existsSync(parentDir)) {
+          mkdirSync(parentDir, { recursive: true });
+        }
+        writeFileSync(target, content, "utf-8");
+        return target;
+      },
     };
 
     const artifact: ArtifactContext = {
@@ -941,14 +1175,33 @@ export class WorkflowRunner {
       };
     }
 
+    const sleep = createCancellableSleep(runAbortController.signal);
+    const scopedFetch = createCancellableFetch(
+      runAbortController.signal,
+      () => activeRunState.cancelled
+    );
+
     const sandbox = {
       agent,
       world,
+      zx,
       files,
       artifact,
       phase,
       log,
       report,
+      sleep,
+      fetch: scopedFetch,
+      Headers,
+      Request,
+      Response,
+      URL,
+      URLSearchParams,
+      AbortController,
+      AbortSignal,
+      TextEncoder,
+      TextDecoder,
+      structuredClone,
       Promise,
       JSON,
       Math,
@@ -988,6 +1241,7 @@ export class WorkflowRunner {
           status.result = normalizeVmValue(result);
         }
         status.completedAt = Date.now();
+        runSettled = true;
         persistAndSync();
         await timelineChain;
         return status;
@@ -998,12 +1252,18 @@ export class WorkflowRunner {
           }
         }
         status.status = activeRunState.cancelled ? "cancelled" : "failed";
-        status.error = err instanceof Error ? err.message : String(err);
+        status.error = activeRunState.cancelled
+          ? "Workflow cancelled by user"
+          : err instanceof Error
+            ? err.message
+            : String(err);
         status.completedAt = Date.now();
+        runSettled = true;
         persistAndSync();
         await timelineChain;
         return status;
       } finally {
+        runSettled = true;
         this.activeRuns.delete(runId);
       }
     })();

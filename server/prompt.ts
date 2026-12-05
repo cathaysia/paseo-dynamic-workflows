@@ -39,6 +39,7 @@ function triggerPolicySection(policy: TriggerPolicy): string {
         "",
         "### When NOT to use `run_dynamic_workflow`",
         "- Do NOT use it for quick Q&A, explanations, reading a couple of files, simple 1–3 file edits, or tasks that finish cleanly in one turn.",
+        "- Do NOT use it as a zero-subagent (`live=0`) imperative shell/ops script runner; run single-agent CLI/ops sequences directly in your session or delegate to a subagent instead.",
       ].join("\n");
   }
 }
@@ -56,10 +57,17 @@ export function buildWorkflowSystemPrompt(policy: TriggerPolicy): string {
     "- `phase(title: string)` or `await phase(title, async () => ...)`: Start a stage in Paseo's swimlane pipeline. Use scoped `phase(title, fn)` to overlap stages and stream downstream agents as soon as an upstream worker finishes without waiting for the entire stage.",
     "- `agent(name?, systemOrConfig?)`: Create/reuse a subagent. Config supports `{ provider?, system?, isolation?: \"worktree\" | \"local\", dependsOn?: string[] }`.",
     "- `await worker.ask<T>(prompt, { timeoutMs?, retries?, dependsOn? })`: Query the subagent (default `timeoutMs` is 10 minutes); returns parsed JSON or string, caches non-empty completed results by `(agentName, promptHash)`, and throws on error, timeout, or permission block.",
-    "- `await world.run(cmd, args?, { cwd?, env?, timeoutMs? })`: Run a real command; returns `{ exitCode, stdout, stderr }` and records a deterministic gate on the current phase.",
-    "- `await files.glob(pattern)` / `await files.grep(pattern, filePattern?)`: Discover workspace files and matches.",
-    "- `report(data)` / `log(message)` / `await artifact.markdown(name, content, { title? })`: Emit live telemetry and markdown artifacts.",
+    "- `await world.run(cmd, args?, { cwd?, env?, timeoutMs?, input? })`: Run a direct executable (no shell) with optional stdin `input`; returns `{ exitCode, stdout, stderr }` and records a deterministic gate on the current phase.",
+    "- `await zx(async ({ $, cd, YAML, fetch, retry, sleep, fs, glob, path }) => ..., { cwd?, env?, timeoutMs? })`: Run an isolated scoped `zx` step (also supports namespace form `` await zx(async (s) => { s.cd('/tmp'); await s.$`git branch --show-current`; }) ``). Each `zx()` call has its own `cd`/`cwd`/`env` state so concurrent steps never interfere and host `process.cwd()` is never mutated. Use `$` only for single-line short CLI commands (pass stdin via `$({ input })` and handle exit codes via `.nothrow()`).",
+    "- `await files.glob(pattern)` / `await files.grep(pattern, filePattern?)` / `await files.read(path)` / `await files.write(path, content)`: Workspace file discovery and UTF-8 I/O.",
+    "- Native `fetch`, `URL`, `URLSearchParams`, `AbortController`, `sleep(ms)`, `zx.YAML`, `report(data)`, `log(message)`, and `await artifact.markdown(name, content, { title? })`.",
     "- Return a concise summary object at the end of the script.",
+    "",
+    "### Forbidden in workflow scripts (enforced at runtime)",
+    "- NEVER invoke `bash`, `sh`, `zsh`, `dash`, `fish`, `cmd`, `powershell`, `pwsh`, or `.sh`/`.ps1`/`.bat` shell scripts via `world.run()` or `zx` `$` — the runner rejects them immediately.",
+    "- NEVER put multiline commands, command chains (`;`, `&&`, `||`), heredocs (`<<EOF`), command substitutions (`$(...)` / backticks), background `&` jobs, or large/multiline inline scripts (`python3 -c`, `ruby -e`, `node -e`) in `world.run()` or `$`. Command/argument sizes are strictly capped.",
+    "- Write all control flow, loops, JSON/YAML parsing (`JSON.parse`, `YAML.parse`), HTTP requests (`fetch`), retries (`retry`/`sleep`), and file I/O (`fs` / `files`) in TypeScript; pass large payloads via stdin (`{ input }`) or files instead of argv.",
+    "- NEVER launch `run_dynamic_workflow` for pure shell/ops scripts with zero `agent().ask()` calls.",
     "",
     "### Required provider/model selection",
     "- Before launching a workflow that calls `agent().ask()`, MUST explicitly set `run_dynamic_workflow.subagentModel` to a confirmed full `provider/model` value, for example `codex/gpt-6.1-sol` when that is the current agent's model. Do not rely on omitted model parameters to inherit the parent model.",

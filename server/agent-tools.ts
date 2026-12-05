@@ -1,4 +1,5 @@
 import type { PaseoApi } from "@getpaseo/client";
+import { unrefTimer } from "./timers.ts";
 import {
   defineAgentTool,
   type AgentToolDefinition,
@@ -19,7 +20,7 @@ const PERMISSION_POLL_DELAY_MS = 5_000;
 function sleepUnref(ms: number): Promise<void> {
   return new Promise((resolve) => {
     const timer = setTimeout(resolve, ms);
-    timer.unref?.();
+    unrefTimer(timer);
   });
 }
 
@@ -185,7 +186,7 @@ async function waitBrieflyOrDetach(
     const timer = setTimeout(() => {
       finish({ settled: false });
     }, waitMs);
-    timer.unref?.();
+    unrefTimer(timer);
 
     signal.addEventListener("abort", onAbort, { once: true });
 
@@ -282,7 +283,7 @@ export function createWorkflowAgentTools(
     name: "run_dynamic_workflow",
     title: "Run Dynamic Workflow",
     description:
-      "Execute a TypeScript multi-agent dynamic workflow in Paseo with parallel subagents, SQLite zero-token step caching, deterministic world.run() command gates, and optional Git worktree isolation. Waits up to waitMs (default 30s) for quick runs; longer workflows automatically continue in the background without timing out and notify this agent upon completion. Use proactively for long-horizon multi-stage tasks (3+ phases), parallel fan-out across 4+ files/modules, independent author-vs-reviewer verification, or iterative build/test-gated repair loops. Do NOT use for quick questions or small 1-3 file edits.",
+      "Execute a TypeScript multi-agent dynamic workflow in Paseo with parallel subagents, SQLite zero-token step caching, deterministic world.run() / scoped zx() command gates, and optional Git worktree isolation. Waits up to waitMs (default 30s) for quick runs; longer workflows automatically continue in the background without timing out and notify this agent upon completion. Use proactively for long-horizon multi-stage tasks (3+ phases), parallel fan-out across 4+ files/modules, independent author-vs-reviewer verification, or iterative build/test-gated repair loops. Do NOT use for quick questions, small 1-3 file edits, or zero-subagent shell/ops scripts; bash and shell scripts are disabled inside workflows.",
     input: z
       .object({
         title: z
@@ -297,7 +298,7 @@ export function createWorkflowAgentTools(
           .min(1)
           .optional()
           .describe(
-            "Inline TypeScript workflow body using phase(), agent().ask<T>(), world.run(), files.glob/grep(), report(), artifact.markdown(), and return."
+            "Inline TypeScript workflow body using phase(), agent().ask<T>(), world.run(), scoped zx(async ({ $, cd, YAML, fetch, retry, sleep, fs }) => ...), files.glob/grep/read/write(), fetch(), report(), artifact.markdown(), and return. Bash and shell scripts are forbidden."
           ),
         path: z
           .string()

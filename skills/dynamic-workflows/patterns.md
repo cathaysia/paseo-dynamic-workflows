@@ -92,3 +92,38 @@ phase("Run project integration test suite");
 const suite = await world.run("pnpm", ["test"]);
 return { modules: branches, integrationPassed: suite.exitCode === 0 };
 ```
+
+---
+
+## 4. Isolated Scoped `zx()` Verification (No Bash / No Escaping Hell)
+
+Use scoped `zx()` blocks whenever a multi-agent workflow needs short CLI inspection, YAML/JSON parsing, stdin piping, or HTTP readiness checks without shell scripts or shared `cwd` pollution:
+
+```ts
+phase("Inspect branch and manifest");
+const meta = await zx(async ({ $, cd, YAML, fs }) => {
+  cd("deploy");
+  const branch = (await $`git branch --show-current`).stdout.trim();
+  const manifest = YAML.parse(await fs.readFile("service.yaml", "utf-8"));
+  return { branch, serviceName: manifest.metadata.name };
+});
+
+phase("Apply dry-run gate and verify health");
+const check = await zx(async ({ $, fetch, retry }) => {
+  const dryRun = await $({
+    input: zx.YAML.stringify({ apiVersion: "v1", kind: "ConfigMap", metadata: { name: meta.serviceName } }),
+    nothrow: true,
+  })`kubectl apply --dry-run=server -f -`;
+  if (dryRun.exitCode !== 0) {
+    return { ok: false, stderr: dryRun.stderr };
+  }
+  const health = await retry(3, "500ms", async () => {
+    const res = await fetch("http://127.0.0.1:8080/healthz");
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return await res.json();
+  });
+  return { ok: true, health };
+});
+
+return { meta, check };
+```
