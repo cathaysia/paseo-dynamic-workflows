@@ -17,12 +17,14 @@ export interface AgentConfig {
   system?: string;
   isolation?: "worktree" | "local";
   dependsOn?: string[];
+  cache?: boolean;
 }
 
 export interface AskOptions {
   timeoutMs?: number;
   retries?: number;
   dependsOn?: string[];
+  cache?: boolean;
 }
 
 export interface AgentInstance {
@@ -141,10 +143,30 @@ export interface ZxRunner {
   readonly which: typeof which;
 }
 
+export interface ParentAskOptions {
+  title?: string;
+  state?: unknown;
+  timeoutMs?: number;
+}
+
+export interface CheckpointSnapshot {
+  readonly id: string;
+  readonly title?: string;
+  readonly phase?: string;
+  readonly prompt: string;
+  readonly state?: unknown;
+  readonly createdAt: number;
+}
+
+export interface ParentContext {
+  ask<T = unknown>(prompt: string, options?: ParentAskOptions): Promise<T>;
+}
+
 export interface PhaseScopeContext {
   agent: (name?: string, configOrSystem?: string | AgentConfig) => AgentInstance;
   world: WorldContext;
   zx: ZxRunner;
+  parent: ParentContext;
 }
 
 export interface PhaseFn {

@@ -48,15 +48,16 @@ export function buildWorkflowSystemPrompt(policy: TriggerPolicy): string {
   return [
     "## Dynamic Workflows (Paseo Orchestration)",
     "",
-    "You have native tools (`run_dynamic_workflow`, `get_dynamic_workflow_status`, `cancel_dynamic_workflow`, `retry_dynamic_workflow_agent`) to orchestrate multiple subagents with pure TypeScript scripts, SQLite zero-token step caching, concurrency limits, deterministic shell gates, and optional Git worktree isolation.",
+    "You have native tools (`run_dynamic_workflow`, `respond_dynamic_workflow`, `get_dynamic_workflow_status`, `cancel_dynamic_workflow`, `retry_dynamic_workflow_agent`) to orchestrate multiple subagents with pure TypeScript scripts, SQLite zero-token step caching, concurrency limits, deterministic shell gates, initiator checkpoints, and optional Git worktree isolation.",
     "",
     triggerPolicySection(policy),
     "",
     "### Execution & TypeScript DSL",
     "Pass an inline TypeScript `script` (or workspace `path`) and a concise `title` to `run_dynamic_workflow`. Long workflows automatically detach to the background after `waitMs` (default 30s, set `0` to background immediately) and send a follow-up completion message when done — end your turn or do independent work instead of polling, and do NOT split workflows or set artificially tight `ask()` timeouts to stay under 3 minutes. Available sandbox globals:",
     "- `phase(title: string)` or `await phase(title, async () => ...)`: Start a stage in Paseo's swimlane pipeline. Use scoped `phase(title, fn)` to overlap stages and stream downstream agents as soon as an upstream worker finishes without waiting for the entire stage.",
-    "- `agent(name?, systemOrConfig?)`: Create/reuse a subagent. Config supports `{ provider?, system?, isolation?: \"worktree\" | \"local\", dependsOn?: string[] }`.",
-    "- `await worker.ask<T>(prompt, { timeoutMs?, retries?, dependsOn? })`: Query the subagent (default `timeoutMs` is 10 minutes); returns parsed JSON or string, caches non-empty completed results by `(agentName, promptHash)`, and throws on error, timeout, or permission block.",
+    "- `agent(name?, systemOrConfig?)`: Create/reuse a subagent. Config supports `{ provider?, system?, isolation?: \"worktree\" | \"local\", dependsOn?: string[], cache?: boolean }`.",
+    "- `await worker.ask<T>(prompt, { timeoutMs?, retries?, dependsOn?, cache? })`: Query the subagent (default `timeoutMs` is 10 minutes); returns parsed JSON or string, caches non-empty completed results by `(agentName, promptHash)` unless `cache: false`, and throws on error, timeout, or permission block. Calls sharing the same `agentName` automatically serialize and reuse the same live subagent session.",
+    "- `await parent.ask<T>(prompt, { title?, state?, timeoutMs? })`: Pause at an initiator checkpoint so the parent agent (or user) can inspect progress and respond via `respond_dynamic_workflow` without deadlock. Supports `action: \"resume\"` (return `<T>` to continue or loop back reusing warm subagents), `action: \"inject\"` (run a temporary TypeScript step reusing live subagents, then recheck by default), `action: \"replace\"` (rewrite the remaining workflow after the checkpoint reusing live subagents without replaying earlier steps; read prior snapshot via the `checkpoint` global), or `action: \"abort\"`.",
     "- `await world.run(cmd, args?, { cwd?, env?, timeoutMs?, input? })`: Run a direct executable (no shell) with optional stdin `input`; returns `{ exitCode, stdout, stderr }` and records a deterministic gate on the current phase.",
     "- `await zx(async ({ $, cd, YAML, fetch, retry, sleep, fs, glob, path }) => ..., { cwd?, env?, timeoutMs? })`: Run an isolated scoped `zx` step (also supports namespace form `` await zx(async (s) => { s.cd('/tmp'); await s.$`git branch --show-current`; }) ``). Each `zx()` call has its own `cd`/`cwd`/`env` state so concurrent steps never interfere and host `process.cwd()` is never mutated. Use `$` only for single-line short CLI commands (pass stdin via `$({ input })` and handle exit codes via `.nothrow()`).",
     "- `await files.glob(pattern)` / `await files.grep(pattern, filePattern?)` / `await files.read(path)` / `await files.write(path, content)`: Workspace file discovery and UTF-8 I/O.",
@@ -80,6 +81,7 @@ export function buildWorkflowSystemPrompt(policy: TriggerPolicy): string {
     "- Fan out with `Promise.all(items.map(item => agent(`worker-${item}`).ask<Result>(...)))`; reuse one named `agent(\"judge\")` only when sequential calibration matters.",
     "- For pipelined DAGs where downstream reviewers can start per-item as soon as each worker finishes, chain scoped `phase(\"Review\", () => agent(\"reviewer-\" + item, { dependsOn: [\"worker-\" + item] }).ask(...))` inside each item's `.then(...)`.",
     "- Use `isolation: \"worktree\"` whenever parallel workers modify repository files.",
-    "- Keep `ask()` prompts free of volatile loop counters or timestamps when possible so reruns hit the SQLite cache at 0 tokens.",
+    "- Keep `ask()` prompts free of volatile loop counters or timestamps when possible so reruns hit the SQLite cache at 0 tokens; pass `{ cache: false }` when re-asking an agent to inspect changed files in a redo loop.",
+    "- Use `parent.ask()` whenever the initiating agent should verify changes before high-impact steps (such as submitting a PR, auto-merging, or syncing deployment state); on issues, respond with `action: \"resume\"` for built-in redo loops, `action: \"inject\"` for ad-hoc fix steps, or `action: \"replace\"` to change the remaining pipeline.",
   ].join("\n");
 }

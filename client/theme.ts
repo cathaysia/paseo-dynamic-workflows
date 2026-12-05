@@ -74,6 +74,7 @@ export function raisedRing(colors: Colors): ViewStyle {
 
 export type SemanticStatus =
   | "running"
+  | "waiting"
   | "completed"
   | "cached"
   | "passed"
@@ -85,6 +86,8 @@ export function statusColor(colors: Colors, status: SemanticStatus): string {
   switch (status) {
     case "running":
       return colors.accent;
+    case "waiting":
+      return colors.statusWarning;
     case "completed":
     case "cached":
     case "passed":
@@ -120,6 +123,8 @@ export function statusIconName(status: SemanticStatus): string {
   switch (status) {
     case "running":
       return "LoaderCircle";
+    case "waiting":
+      return "Clock";
     case "completed":
     case "passed":
       return "CheckCircle2";
@@ -139,6 +144,8 @@ export function statusLabel(status: SemanticStatus): string {
   switch (status) {
     case "running":
       return "Running";
+    case "waiting":
+      return "Waiting";
     case "completed":
       return "Completed";
     case "cached":

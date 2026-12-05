@@ -42,13 +42,35 @@ export type WorkflowGate = z.infer<typeof WorkflowGateSchema>;
 export const WorkflowPhaseSchema = z.object({
   title: z.string(),
   timestamp: z.number(),
-  status: z.enum(["pending", "running", "completed", "failed"]).optional(),
+  status: z.enum(["pending", "running", "waiting", "completed", "failed"]).optional(),
   workers: z.array(WorkflowWorkerItemSchema).optional(),
   rounds: z.number().optional(),
   gate: WorkflowGateSchema.optional(),
 });
 
 export type WorkflowPhase = z.infer<typeof WorkflowPhaseSchema>;
+
+export const WorkflowCheckpointSchema = z.object({
+  id: z.string(),
+  phase: z.string().optional(),
+  title: z.string().optional(),
+  prompt: z.string(),
+  state: z.any().optional(),
+  createdAt: z.number(),
+});
+
+export type WorkflowCheckpoint = z.infer<typeof WorkflowCheckpointSchema>;
+
+export const WorkflowCheckpointActionSchema = z.enum([
+  "resume",
+  "inject",
+  "replace",
+  "abort",
+]);
+
+export type WorkflowCheckpointAction = z.infer<
+  typeof WorkflowCheckpointActionSchema
+>;
 
 export const WorkflowArtifactItemSchema = z.object({
   id: z.string(),
@@ -73,7 +95,7 @@ export const WorkflowRunStatusSchema = z.object({
   scriptPath: z.string().optional(),
   workspaceId: z.string().optional(),
   parentAgentId: z.string().optional(),
-  status: z.enum(["running", "completed", "failed", "cancelled"]),
+  status: z.enum(["running", "waiting", "completed", "failed", "cancelled"]),
   currentPhase: z.string().optional(),
   phases: z.array(WorkflowPhaseSchema),
   reports: z.array(WorkflowReportItemSchema),
@@ -84,6 +106,7 @@ export const WorkflowRunStatusSchema = z.object({
   startedAt: z.number(),
   completedAt: z.number().optional(),
   artifacts: z.array(WorkflowArtifactItemSchema).optional(),
+  pendingCheckpoint: WorkflowCheckpointSchema.optional(),
 });
 
 export type WorkflowRunStatus = z.infer<typeof WorkflowRunStatusSchema>;
@@ -99,7 +122,7 @@ export const AgentWorkflowSummarySchema = z.object({
   activeRunTitle: z.string().nullable(),
   activePhase: z.string().nullable(),
   latestRunStatus: z
-    .enum(["running", "completed", "failed", "cancelled"])
+    .enum(["running", "waiting", "completed", "failed", "cancelled"])
     .nullable(),
 });
 

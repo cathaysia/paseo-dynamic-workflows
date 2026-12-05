@@ -7,9 +7,17 @@ import {
 } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import type { WorkflowSettings } from "../shared/settings";
-import type { WorkflowRunStatus } from "../shared/types";
+import {
+  WorkflowCheckpointActionSchema,
+  type WorkflowCheckpoint,
+  type WorkflowRunStatus,
+} from "../shared/types.ts";
 import type { WorkflowCache } from "./engine/cache";
-import type { WorkflowRunner, WorkflowStartHandle } from "./engine/runner";
+import type {
+  WorkflowCheckpointEvent,
+  WorkflowRunner,
+  WorkflowStartHandle,
+} from "./engine/runner";
 
 export const DEFAULT_TOOL_WAIT_MS = 30_000;
 export const MAX_TOOL_WAIT_MS = 120_000;
@@ -29,6 +37,32 @@ function formatElapsedSeconds(startedAt: number): string {
   return `${secs.toFixed(1)}s`;
 }
 
+function formatCheckpointDetails(
+  runId: string,
+  checkpoint: WorkflowCheckpoint
+): string[] {
+  const lines = [
+    `Checkpoint ID: ${checkpoint.id}`,
+    `Phase: ${checkpoint.phase ?? checkpoint.title ?? "Initiator Check"}`,
+    `Prompt:\n${checkpoint.prompt}`,
+  ];
+  if (checkpoint.state !== undefined) {
+    const serialized =
+      typeof checkpoint.state === "string"
+        ? checkpoint.state
+        : JSON.stringify(checkpoint.state, null, 2);
+    lines.push(`State:\n${serialized.slice(0, 4000)}`);
+  }
+  lines.push(
+    `Respond with respond_dynamic_workflow({ runId: "${runId}", checkpointId: "${checkpoint.id}", action: "resume" | "inject" | "replace" | "abort", ... }):`,
+    `- action: "resume" with response (JSON/value) to continue the current workflow or loop back`,
+    `- action: "inject" with script (and optional recheck: true/false) to run a hotfix/extra step reusing live subagents`,
+    `- action: "replace" with script to rewrite the remaining workflow after this checkpoint reusing live subagents`,
+    `- action: "abort" with optional reason to stop the workflow cleanly`
+  );
+  return lines;
+}
+
 function summarizeRun(status: WorkflowRunStatus): string {
   const totalSteps = status.cachedStepsCount + status.liveStepsCount;
   const phaseSummary = status.phases
@@ -39,7 +73,8 @@ function summarizeRun(status: WorkflowRunStatus): string {
         ? `exit ${gate.exitCode}`
         : gate?.status;
       const gateText = gate ? ` | gate(${gate.command}): ${gateResult}` : "";
-      return `  ${idx + 1}. ${p.title} [${p.status ?? "completed"}] (${workerCount} worker${workerCount === 1 ? "" : "s"}${gateText})`;
+      const roundsText = p.rounds && p.rounds > 1 ? ` · round ${p.rounds}` : "";
+      return `  ${idx + 1}. ${p.title} [${p.status ?? "completed"}]${roundsText} (${workerCount} worker${workerCount === 1 ? "" : "s"}${gateText})`;
     })
     .join("\n");
 
@@ -55,6 +90,12 @@ function summarizeRun(status: WorkflowRunStatus): string {
       `Artifacts: ${status.artifacts.map((a) => a.path ?? a.title).join(", ")}`
     );
   }
+  if (status.status === "waiting" && status.pendingCheckpoint) {
+    lines.push(
+      "",
+      ...formatCheckpointDetails(status.runId, status.pendingCheckpoint)
+    );
+  }
   if (status.error) {
     lines.push(`Error: ${status.error}`);
   }
@@ -65,6 +106,19 @@ function summarizeRun(status: WorkflowRunStatus): string {
         : JSON.stringify(status.result, null, 2);
     lines.push(`Result:\n${serialized.slice(0, 6000)}`);
   }
+  return lines.join("\n");
+}
+
+function summarizeCheckpointPause(
+  status: WorkflowRunStatus,
+  checkpoint: WorkflowCheckpoint
+): string {
+  const lines = [
+    `Workflow ${status.title ? `"${status.title}" ` : ""}(${status.runId}): WAITING FOR INITIATOR CHECKPOINT (${formatElapsedSeconds(status.startedAt)} elapsed)`,
+    `Steps so far: ${status.liveStepsCount} live, ${status.cachedStepsCount} cached`,
+    "",
+    ...formatCheckpointDetails(status.runId, checkpoint),
+  ];
   return lines.join("\n");
 }
 
@@ -84,7 +138,7 @@ function summarizeDetachedRun(
   );
   if (notifyOnFinish) {
     lines.push(
-      "You will automatically receive a follow-up message with the full summary once the workflow finishes. End your turn or work on independent tasks instead of polling in a loop."
+      "You will automatically receive a follow-up message if the workflow pauses at a parent.ask() checkpoint or once it finishes. End your turn or work on independent tasks instead of polling in a loop."
     );
   }
   lines.push(
@@ -93,20 +147,33 @@ function summarizeDetachedRun(
   return lines.join("\n");
 }
 
-async function deliverCompletionNotification(
-  paseo: PaseoApi,
-  parentAgentId: string,
-  finalStatus: WorkflowRunStatus
+interface ParentNotificationParams {
+  paseo: PaseoApi;
+  parentAgentId: string;
+  runId: string;
+  message: string;
+  shouldSend?: () => boolean;
+}
+
+async function deliverParentNotification(
+  params: Omit<ParentNotificationParams, "runId">
 ): Promise<void> {
+  const { paseo, parentAgentId, message, shouldSend } = params;
+  if (shouldSend && !shouldSend()) {
+    return;
+  }
   const parentHandle = paseo.agents.ref(parentAgentId);
   if (!parentHandle || typeof parentHandle.send !== "function") {
     return;
   }
 
   // Calling send() without sourceAgentId defaults to human-style interrupt, so
-  // wait until the parent agent is idle before delivering the completion update.
+  // wait until the parent agent is idle before delivering the update.
   if (typeof parentHandle.refresh === "function") {
     for (let round = 0; round < MAX_NOTIFY_WAIT_ROUNDS; round++) {
+      if (shouldSend && !shouldSend()) {
+        return;
+      }
       const refetched = await parentHandle.refresh().catch(() => null);
       const snap = refetched?.agent;
       if (!snap) break;
@@ -148,54 +215,112 @@ async function deliverCompletionNotification(
     }
   }
 
-  const label =
-    finalStatus.status === "completed"
-      ? "[Dynamic Workflow Completed]"
-      : "[Dynamic Workflow Failed]";
-  const heading = `${label} ${finalStatus.title ? `"${finalStatus.title}" ` : ""}(${finalStatus.runId})`;
-  await parentHandle.send(`${heading}\n\n${summarizeRun(finalStatus)}`);
+  if (shouldSend && !shouldSend()) {
+    return;
+  }
+  await parentHandle.send(message);
 }
 
-async function waitBrieflyOrDetach(
-  started: WorkflowStartHandle,
-  waitMs: number,
-  signal: AbortSignal
-): Promise<
-  { settled: true; status: WorkflowRunStatus } | { settled: false }
-> {
-  if (started.status.status !== "running") {
-    return { settled: true, status: await started.promise };
-  }
-  if (waitMs <= 0 || signal.aborted) {
-    return { settled: false };
+interface InlineRunWaiter {
+  onCheckpoint: (event: WorkflowCheckpointEvent) => void;
+  onSettled: (status: WorkflowRunStatus) => void;
+}
+
+type ToolWaitOutcome =
+  | { kind: "settled"; status: WorkflowRunStatus }
+  | {
+      kind: "checkpoint";
+      status: WorkflowRunStatus;
+      checkpoint: WorkflowCheckpoint;
+    }
+  | { kind: "detached" };
+
+function isTerminalStatus(status: WorkflowRunStatus["status"]): boolean {
+  return (
+    status === "completed" || status === "failed" || status === "cancelled"
+  );
+}
+
+async function waitBrieflyOrDetach(params: {
+  started: WorkflowStartHandle;
+  waitMs: number;
+  signal: AbortSignal;
+  inlineWaiters: Map<string, InlineRunWaiter>;
+  onRegisterWatcher: () => void;
+}): Promise<ToolWaitOutcome> {
+  const { started, waitMs, signal, inlineWaiters, onRegisterWatcher } = params;
+  if (isTerminalStatus(started.status.status)) {
+    return { kind: "settled", status: await started.promise };
   }
 
-  return await new Promise((resolve) => {
+  const existingCp = started.getPendingCheckpointEvent();
+  if (existingCp && !existingCp.isDelivered()) {
+    existingCp.markDelivered();
+    onRegisterWatcher();
+    return {
+      kind: "checkpoint",
+      status: existingCp.status,
+      checkpoint: existingCp.checkpoint,
+    };
+  }
+
+  if (waitMs <= 0 || signal.aborted) {
+    onRegisterWatcher();
+    return { kind: "detached" };
+  }
+
+  return await new Promise<ToolWaitOutcome>((resolve) => {
     let done = false;
-    const finish = (
-      result: { settled: true; status: WorkflowRunStatus } | { settled: false }
-    ) => {
+    let unsubLocal: (() => void) | undefined;
+
+    const finish = (result: ToolWaitOutcome) => {
       if (done) return;
       done = true;
       clearTimeout(timer);
       signal.removeEventListener("abort", onAbort);
+      if (inlineWaiters.get(started.runId) === waiter) {
+        inlineWaiters.delete(started.runId);
+      }
+      unsubLocal?.();
       resolve(result);
     };
 
     const onAbort = () => {
       // Do NOT cancel the workflow on tool-call abort/timeout; detach cleanly.
-      finish({ settled: false });
+      finish({ kind: "detached" });
     };
 
+    const waiter: InlineRunWaiter = {
+      onCheckpoint: (ev) => {
+        ev.markDelivered();
+        finish({
+          kind: "checkpoint",
+          status: ev.status,
+          checkpoint: ev.checkpoint,
+        });
+      },
+      onSettled: (finalStatus) => {
+        finish({ kind: "settled", status: finalStatus });
+      },
+    };
+
+    inlineWaiters.set(started.runId, waiter);
+    onRegisterWatcher();
+
+    unsubLocal = started.subscribeCheckpoints((ev) => {
+      if (ev.isDelivered()) return;
+      waiter.onCheckpoint(ev);
+    });
+
     const timer = setTimeout(() => {
-      finish({ settled: false });
+      finish({ kind: "detached" });
     }, waitMs);
     unrefTimer(timer);
 
     signal.addEventListener("abort", onAbort, { once: true });
 
     void started.promise.then((finalStatus) => {
-      finish({ settled: true, status: finalStatus });
+      waiter.onSettled(finalStatus);
     });
   });
 }
@@ -206,21 +331,20 @@ export function createWorkflowAgentTools(
   getSettings: () => WorkflowSettings
 ): AgentToolDefinition[] {
   const notificationQueues = new Map<string, Promise<void>>();
+  const watchedRuns = new Set<string>();
+  const inlineWaiters = new Map<string, InlineRunWaiter>();
 
-  const enqueueNotification = (
-    paseo: PaseoApi,
-    parentAgentId: string,
-    finalStatus: WorkflowRunStatus
-  ) => {
+  const enqueueNotification = (params: ParentNotificationParams) => {
+    const { paseo, parentAgentId, runId, message, shouldSend } = params;
     const prev = notificationQueues.get(parentAgentId) ?? Promise.resolve();
     const next = prev
       .catch(() => {})
       .then(() =>
-        deliverCompletionNotification(paseo, parentAgentId, finalStatus)
+        deliverParentNotification({ paseo, parentAgentId, message, shouldSend })
       )
       .catch((err) => {
         console.error(
-          `[paseo-dynamic-workflows] failed to notify parent agent '${parentAgentId}' for run '${finalStatus.runId}':`,
+          `[paseo-dynamic-workflows] failed to notify parent agent '${parentAgentId}' for run '${runId}':`,
           err
         );
       })
@@ -230,6 +354,70 @@ export function createWorkflowAgentTools(
         }
       });
     notificationQueues.set(parentAgentId, next);
+  };
+
+  const ensureRunWatcher = (params: {
+    started: WorkflowStartHandle;
+    notifyOnFinish: boolean;
+    parentAgentId: string;
+    paseo: PaseoApi;
+  }) => {
+    const { started, notifyOnFinish, parentAgentId, paseo } = params;
+    if (!notifyOnFinish || !parentAgentId) {
+      void started.promise.catch(() => {});
+      return;
+    }
+    if (watchedRuns.has(started.runId)) {
+      return;
+    }
+    watchedRuns.add(started.runId);
+
+    const unsubCheckpoint = started.subscribeCheckpoints((ev) => {
+      const waiter = inlineWaiters.get(started.runId);
+      if (waiter) {
+        waiter.onCheckpoint(ev);
+        return;
+      }
+      if (ev.isDelivered()) return;
+      ev.markDelivered();
+      const heading = `[Dynamic Workflow Checkpoint] ${ev.status.title ? `"${ev.status.title}" ` : ""}(${started.runId})`;
+      const message = `${heading}\n\n${summarizeCheckpointPause(ev.status, ev.checkpoint)}`;
+      enqueueNotification({
+        paseo,
+        parentAgentId,
+        runId: started.runId,
+        message,
+        shouldSend: () =>
+          runner.isCheckpointPending(started.runId, ev.checkpoint.id),
+      });
+    });
+
+    void started.promise
+      .then((finalStatus) => {
+        unsubCheckpoint();
+        watchedRuns.delete(started.runId);
+        const waiter = inlineWaiters.get(started.runId);
+        if (waiter) {
+          waiter.onSettled(finalStatus);
+          return;
+        }
+        if (finalStatus.status === "cancelled") return;
+        const label =
+          finalStatus.status === "completed"
+            ? "[Dynamic Workflow Completed]"
+            : "[Dynamic Workflow Failed]";
+        const heading = `${label} ${finalStatus.title ? `"${finalStatus.title}" ` : ""}(${finalStatus.runId})`;
+        enqueueNotification({
+          paseo,
+          parentAgentId,
+          runId: finalStatus.runId,
+          message: `${heading}\n\n${summarizeRun(finalStatus)}`,
+        });
+      })
+      .catch(() => {
+        unsubCheckpoint();
+        watchedRuns.delete(started.runId);
+      });
   };
 
   const resolveToolRun = async (params: {
@@ -242,8 +430,21 @@ export function createWorkflowAgentTools(
   }): Promise<AgentToolResult> => {
     const { started, waitMs, notifyOnFinish, parentAgentId, paseo, signal } =
       params;
-    const outcome = await waitBrieflyOrDetach(started, waitMs, signal);
-    if (outcome.settled) {
+    const outcome = await waitBrieflyOrDetach({
+      started,
+      waitMs,
+      signal,
+      inlineWaiters,
+      onRegisterWatcher: () =>
+        ensureRunWatcher({
+          started,
+          notifyOnFinish,
+          parentAgentId,
+          paseo,
+        }),
+    });
+
+    if (outcome.kind === "settled") {
       return {
         text: summarizeRun(outcome.status),
         structuredContent: outcome.status,
@@ -251,8 +452,20 @@ export function createWorkflowAgentTools(
       };
     }
 
+    if (outcome.kind === "checkpoint") {
+      return {
+        text: summarizeCheckpointPause(outcome.status, outcome.checkpoint),
+        structuredContent: {
+          ...outcome.status,
+          pausedAtCheckpoint: outcome.checkpoint,
+          notifyOnFinish,
+        },
+        isError: false,
+      };
+    }
+
     const latest = cache.getRun(started.runId) ?? started.status;
-    if (latest.status !== "running") {
+    if (isTerminalStatus(latest.status)) {
       const finalStatus = await started.promise;
       return {
         text: summarizeRun(finalStatus),
@@ -261,15 +474,20 @@ export function createWorkflowAgentTools(
       };
     }
 
-    if (notifyOnFinish && parentAgentId) {
-      void started.promise
-        .then((finalStatus) => {
-          if (finalStatus.status === "cancelled") return;
-          enqueueNotification(paseo, parentAgentId, finalStatus);
-        })
-        .catch(() => {});
-    } else {
-      void started.promise.catch(() => {});
+    if (latest.status === "waiting" && latest.pendingCheckpoint) {
+      const pendingEv = started.getPendingCheckpointEvent();
+      if (pendingEv && !pendingEv.isDelivered()) {
+        pendingEv.markDelivered();
+      }
+      return {
+        text: summarizeCheckpointPause(latest, latest.pendingCheckpoint),
+        structuredContent: {
+          ...latest,
+          pausedAtCheckpoint: latest.pendingCheckpoint,
+          notifyOnFinish,
+        },
+        isError: false,
+      };
     }
 
     return {
@@ -302,7 +520,7 @@ export function createWorkflowAgentTools(
           .min(1)
           .optional()
           .describe(
-            "Inline TypeScript workflow body using phase(), agent().ask<T>(), world.run(), scoped zx(async ({ $, cd, YAML, fetch, retry, sleep, fs }) => ...), files.glob/grep/read/write(), fetch(), report(), artifact.markdown(), and return. Bash and shell scripts are forbidden."
+            "Inline TypeScript workflow body using phase(), agent().ask<T>(), parent.ask<T>(), world.run(), scoped zx(async ({ $, cd, YAML, fetch, retry, sleep, fs }) => ...), files.glob/grep/read/write(), fetch(), report(), artifact.markdown(), and return. Bash and shell scripts are forbidden."
           ),
         path: z
           .string()
@@ -528,10 +746,134 @@ export function createWorkflowAgentTools(
     },
   });
 
+  const respondWorkflowTool = defineAgentTool({
+    name: "respond_dynamic_workflow",
+    title: "Respond to Dynamic Workflow Checkpoint",
+    description:
+      "Respond to a dynamic workflow paused at parent.ask(). Supports action: 'resume' (return structured response to continue or trigger redo loop), 'inject' (execute a temporary TypeScript step reusing live subagents, then optionally recheck at the checkpoint), 'replace' (rewrite the remaining workflow after this checkpoint reusing live subagents without replaying earlier side effects), or 'abort' (stop cleanly). Waits up to waitMs (default 30s) before detaching to the background.",
+    input: z
+      .object({
+        runId: z
+          .string()
+          .trim()
+          .min(1)
+          .describe("Workflow run ID waiting at a checkpoint."),
+        checkpointId: z
+          .string()
+          .trim()
+          .min(1)
+          .optional()
+          .describe(
+            "Active checkpoint ID (e.g. cp-1). Optional when replying to the run's current checkpoint; validated when provided."
+          ),
+        action: WorkflowCheckpointActionSchema.optional()
+          .default("resume")
+          .describe(
+            "Checkpoint action: 'resume' (default), 'inject', 'replace', or 'abort'."
+          ),
+        response: z
+          .unknown()
+          .optional()
+          .describe(
+            "JSON-serializable decision/feedback value returned by parent.ask() for 'resume' (or for 'inject' when recheck is false)."
+          ),
+        script: z
+          .string()
+          .min(1)
+          .optional()
+          .describe(
+            "TypeScript snippet to run for action 'inject' (temporary step before re-checking) or 'replace' (new remaining workflow body). Access checkpoint data via the `checkpoint` global and reuse live subagents via `agent(name)`."
+          ),
+        recheck: z
+          .boolean()
+          .optional()
+          .describe(
+            "For action 'inject' only: whether to pause again at this checkpoint after the injected script finishes (default true). Set false to immediately continue the original script."
+          ),
+        reason: z
+          .string()
+          .trim()
+          .min(1)
+          .optional()
+          .describe("Optional cancellation reason for action 'abort'."),
+        waitMs: z
+          .number()
+          .int()
+          .min(0)
+          .max(MAX_TOOL_WAIT_MS)
+          .optional()
+          .describe(
+            "Milliseconds to wait inline before detaching to the background (0-120000, default 30000)."
+          ),
+        notifyOnFinish: z
+          .boolean()
+          .optional()
+          .describe(
+            "When detached to the background, notify this agent on the next checkpoint or upon completion (default true)."
+          ),
+      })
+      .strict()
+      .refine(
+        (v) =>
+          (v.action !== "inject" && v.action !== "replace") ||
+          Boolean(v.script?.trim()),
+        {
+          message:
+            "Provide a non-empty `script` when `action` is 'inject' or 'replace'.",
+        }
+      ),
+    async execute(
+      {
+        runId,
+        checkpointId,
+        action,
+        response,
+        script,
+        recheck,
+        reason,
+        waitMs,
+        notifyOnFinish,
+      },
+      { agent, paseo, signal }
+    ) {
+      if (signal.aborted) {
+        return { isError: true, text: "Checkpoint response cancelled before delivery." };
+      }
+
+      let resumed: WorkflowStartHandle;
+      try {
+        resumed = await runner.respondCheckpoint({
+          runId,
+          checkpointId,
+          action,
+          response,
+          script,
+          recheck,
+          reason,
+        });
+      } catch (err: unknown) {
+        return {
+          isError: true,
+          text: err instanceof Error ? err.message : String(err),
+        };
+      }
+
+      return await resolveToolRun({
+        started: resumed,
+        waitMs: waitMs ?? DEFAULT_TOOL_WAIT_MS,
+        notifyOnFinish: notifyOnFinish ?? true,
+        parentAgentId: agent.id,
+        paseo,
+        signal,
+      });
+    },
+  });
+
   return [
     runWorkflowTool,
     getStatusTool,
     cancelWorkflowTool,
     retryWorkflowAgentTool,
+    respondWorkflowTool,
   ];
 }

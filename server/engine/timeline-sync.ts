@@ -75,6 +75,9 @@ export function toTimelineData(status: WorkflowRunStatus): WorkflowTimelineData 
   if (status.artifacts && status.artifacts.length > 0) {
     payload.artifacts = status.artifacts;
   }
+  if (status.pendingCheckpoint) {
+    payload.pendingCheckpoint = status.pendingCheckpoint;
+  }
   return JSON.parse(JSON.stringify(payload)) as WorkflowTimelineData;
 }
 
@@ -527,7 +530,7 @@ export class WorkflowTimelineSync {
     for (const runId of [...currentTracked]) {
       if (keepRunIds.has(runId)) continue;
       const live = this.getLiveStatus(runId);
-      if (!live || live.status !== "running") {
+      if (!live || (live.status !== "running" && live.status !== "waiting")) {
         currentTracked.delete(runId);
         if (!this.runChains.has(runId)) {
           this.runAgentIds.delete(runId);

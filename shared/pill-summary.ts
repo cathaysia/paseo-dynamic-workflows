@@ -29,17 +29,29 @@ export function resolveWorkflowDisplayTitle(
   return run.runId;
 }
 
+export function isActiveWorkflowStatus(
+  status: WorkflowRunStatus["status"]
+): boolean {
+  return status === "running" || status === "waiting";
+}
+
+function statusSortRank(status: WorkflowRunStatus["status"]): number {
+  if (status === "waiting") return 2;
+  if (status === "running") return 1;
+  return 0;
+}
+
 /**
- * Orders runs for display with actively running workflows first,
+ * Orders runs for display with waiting/running workflows first,
  * followed by most recently started runs.
  */
 export function sortWorkflowRunsForDisplay<
   T extends Pick<WorkflowRunSummaryInput, "status" | "startedAt" | "runId">,
 >(runs: readonly T[]): T[] {
   return [...runs].sort((a, b) => {
-    const aRunning = a.status === "running" ? 1 : 0;
-    const bRunning = b.status === "running" ? 1 : 0;
-    if (aRunning !== bRunning) return bRunning - aRunning;
+    const aRank = statusSortRank(a.status);
+    const bRank = statusSortRank(b.status);
+    if (aRank !== bRank) return bRank - aRank;
     if (a.startedAt !== b.startedAt) return b.startedAt - a.startedAt;
     return b.runId.localeCompare(a.runId);
   });
@@ -56,12 +68,13 @@ export function summarizeAgentWorkflows(
   let failedRuns = 0;
 
   for (const run of sorted) {
-    if (run.status === "running") runningRuns += 1;
+    if (isActiveWorkflowStatus(run.status)) runningRuns += 1;
     else if (run.status === "completed") completedRuns += 1;
     else if (run.status === "failed") failedRuns += 1;
   }
 
-  const activeRun = sorted.find((run) => run.status === "running") ?? null;
+  const activeRun =
+    sorted.find((run) => isActiveWorkflowStatus(run.status)) ?? null;
   const latestRun = sorted[0] ?? null;
 
   return {
@@ -88,6 +101,9 @@ export function formatWorkflowPillLabel(
     if (summary.totalRuns > summary.runningRuns) {
       return `${summary.runningRuns}/${summary.totalRuns} workflows`;
     }
+    if (summary.runningRuns === 1 && summary.latestRunStatus === "waiting") {
+      return "1 workflow waiting";
+    }
     return summary.runningRuns === 1
       ? "1 workflow running"
       : `${summary.runningRuns} workflows running`;
@@ -108,9 +124,15 @@ export function formatWorkflowPillTitle(
     | "failedRuns"
     | "activeRunTitle"
     | "activePhase"
+    | "latestRunStatus"
   >
 ): string {
   if (summary.runningRuns > 0 && summary.activeRunTitle) {
+    if (summary.latestRunStatus === "waiting") {
+      return summary.activePhase
+        ? `${summary.activeRunTitle} · Waiting: ${summary.activePhase}`
+        : `Waiting: ${summary.activeRunTitle}`;
+    }
     return summary.activePhase
       ? `${summary.activeRunTitle} · Phase: ${summary.activePhase}`
       : `Running: ${summary.activeRunTitle}`;

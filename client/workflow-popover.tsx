@@ -7,6 +7,7 @@ import { Pressable, Text, View } from "react-native";
 import {
   cancelWorkflowRpc,
   deleteWorkflowRpc,
+  respondWorkflowRpc,
   retryAgentRpc,
   watchAgentWorkflowsSub,
 } from "../shared/contracts";
@@ -15,6 +16,7 @@ import type { WorkflowRunStatus } from "../shared/types";
 import {
   ActionButton,
   CachePill,
+  CheckpointBanner,
   MetaChip,
   StageView,
   StageViewToggle,
@@ -84,10 +86,11 @@ function PopoverWorkflowCard({
   const toast = useToast();
   const cancelWorkflow = useRpc(cancelWorkflowRpc);
   const retryAgent = useRpc(retryAgentRpc);
+  const respondWorkflow = useRpc(respondWorkflowRpc);
   const deleteWorkflow = useRpc(deleteWorkflowRpc);
 
   const [busyAction, setBusyAction] = useState<
-    "cancel" | "delete" | "retry" | null
+    "cancel" | "delete" | "retry" | "checkpoint" | null
   >(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [viewMode, setViewMode] = useState<StageViewMode>(
@@ -96,6 +99,8 @@ function PopoverWorkflowCard({
 
   const runStatus = run.status as SemanticStatus;
   const isRunning = run.status === "running";
+  const isWaiting = run.status === "waiting";
+  const isActive = isRunning || isWaiting;
   const isFailed = run.status === "failed";
   const runningColor = resolveRunningRingColor(theme);
   const accentColor = isRunning
@@ -120,10 +125,10 @@ function PopoverWorkflowCard({
 
   const progressPct = useMemo(() => {
     if (run.status === "completed") return 100;
-    if (phases.length === 0) return isRunning ? 15 : 0;
+    if (phases.length === 0) return isActive ? 15 : 0;
     const raw = Math.round((completedStages / phases.length) * 100);
-    return isRunning ? Math.max(12, raw) : raw;
-  }, [run.status, isRunning, phases.length, completedStages]);
+    return isActive ? Math.max(12, raw) : raw;
+  }, [run.status, isActive, phases.length, completedStages]);
 
   const elapsed = formatElapsed(run.startedAt, run.completedAt);
   const hasFailedGate = phases.some((p) => p.gate?.status === "failed");
@@ -172,6 +177,32 @@ function PopoverWorkflowCard({
     }
   }, [busyAction, deleteWorkflow, run.runId]);
 
+  const handleRespondCheckpoint = useCallback(
+    async (action: "resume" | "abort") => {
+      if (busyAction !== null || !run.pendingCheckpoint) return;
+      setActionError(null);
+      setBusyAction("checkpoint");
+      try {
+        await respondWorkflow({
+          runId: run.runId,
+          checkpointId: run.pendingCheckpoint.id,
+          action,
+          response:
+            action === "resume"
+              ? { approved: true, action: "approve" }
+              : undefined,
+          reason:
+            action === "abort" ? "Aborted from workflow popover" : undefined,
+        });
+      } catch (err) {
+        setActionError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setBusyAction((prev) => (prev === "checkpoint" ? null : prev));
+      }
+    },
+    [busyAction, respondWorkflow, run.pendingCheckpoint, run.runId]
+  );
+
   const subtitle = [
     run.currentPhase ?? "Dynamic Workflow",
     phases.length > 0 ? `${completedStages}/${phases.length} stages` : "",
@@ -191,7 +222,9 @@ function PopoverWorkflowCard({
         },
         isFailed
           ? { borderWidth: 1, borderColor: withAlpha(c.statusDanger, 0.45) }
-          : raisedRing(c),
+          : isWaiting
+            ? { borderWidth: 1, borderColor: withAlpha(c.statusWarning, 0.45) }
+            : raisedRing(c),
       ]}
     >
       <View
@@ -321,7 +354,7 @@ function PopoverWorkflowCard({
             theme={theme}
             compact={compact}
           />
-          {isRunning ? (
+          {isActive ? (
             <ActionButton
               theme={theme}
               title={busyAction === "cancel" ? "Stopping…" : "Stop"}
@@ -369,9 +402,11 @@ function PopoverWorkflowCard({
             width: `${progressPct}%`,
             backgroundColor: isFailed
               ? c.statusDanger
-              : run.status === "completed"
-                ? c.statusSuccess
-                : runningColor,
+              : isWaiting
+                ? c.statusWarning
+                : run.status === "completed"
+                  ? c.statusSuccess
+                  : runningColor,
           }}
         />
       </View>
@@ -407,6 +442,17 @@ function PopoverWorkflowCard({
               run.error ? undefined : () => void handleRetryAgent("")
             }
           />
+
+          {isWaiting && run.pendingCheckpoint ? (
+            <CheckpointBanner
+              theme={theme}
+              checkpoint={run.pendingCheckpoint}
+              compact={compact}
+              disabled={busyAction !== null}
+              onApprove={() => void handleRespondCheckpoint("resume")}
+              onAbort={() => void handleRespondCheckpoint("abort")}
+            />
+          ) : null}
 
           {run.error ? (
             <View
@@ -521,7 +567,7 @@ function PopoverWorkflowCard({
             </View>
           ) : null}
 
-          {!isRunning ? (
+          {!isActive ? (
             <View
               style={{
                 flexDirection: "row",
@@ -702,7 +748,8 @@ export function WorkflowPopover({
     return (
       <View style={styles.list}>
         {resolvedRuns.map((run, index) => {
-          const defaultExpanded = run.status === "running" || index === 0;
+          const defaultExpanded =
+            run.status === "running" || run.status === "waiting" || index === 0;
           const isExpanded =
             expandedRuns[run.runId] !== undefined
               ? expandedRuns[run.runId]

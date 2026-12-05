@@ -8,6 +8,7 @@ import {
   getWorkflowStatusRpc,
   getWorkflowSourceRpc,
   listWorkflowsRpc,
+  respondWorkflowRpc,
   retryAgentRpc,
   runWorkflowRpc,
   watchAgentWorkflowsSub,
@@ -100,6 +101,12 @@ export default function contribute(server: PluginServerContext) {
     });
     void started.promise.catch(() => {});
     return started.status;
+  });
+
+  server.handle(respondWorkflowRpc, async (input) => {
+    const resumed = await runner.respondCheckpoint(input);
+    void resumed.promise.catch(() => {});
+    return resumed.status;
   });
 
   server.handle(deleteWorkflowRpc, async (input) => {

@@ -3,6 +3,7 @@ import { z } from "zod";
 import { WorkflowTimelineDataSchema } from "./timeline.ts";
 import {
   AgentWorkflowsEventSchema,
+  WorkflowCheckpointActionSchema,
   WorkflowRunInputSchema,
   WorkflowRunStatusSchema,
   WorkflowSummariesEventSchema,
@@ -58,6 +59,20 @@ export const retryAgentRpc = defineRpc({
     agentName: z.string(),
     subagentModel: z.string().optional(),
     agentModels: z.record(z.string(), z.string()).optional(),
+  }),
+  output: WorkflowRunStatusSchema,
+});
+
+export const respondWorkflowRpc = defineRpc({
+  name: "workflow.respond",
+  input: z.object({
+    runId: z.string().min(1),
+    checkpointId: z.string().min(1).optional(),
+    action: WorkflowCheckpointActionSchema.optional().default("resume"),
+    response: z.any().optional(),
+    script: z.string().optional(),
+    recheck: z.boolean().optional(),
+    reason: z.string().optional(),
   }),
   output: WorkflowRunStatusSchema,
 });

@@ -380,3 +380,77 @@ export const FailedGate: Story = {
     },
   },
 };
+
+export const WaitingForInitiatorCheckpoint: Story = {
+  args: {
+    theme: paseoDarkTheme,
+    layout: { compact: false, platform: "web" },
+    agentId: "agent-123",
+    timestamp: new Date(),
+    item: {
+      type: "plugin",
+      kind: "workflow-card",
+      version: 1,
+      data: {
+        runId: "dwf-release-pipeline",
+        title: "Feature Release & ArgoCD Sync",
+        status: "waiting",
+        currentPhase: "Initiator Check",
+        startedAt: Date.now() - 85_000,
+        cachedStepsCount: 0,
+        liveStepsCount: 2,
+        reports: [],
+        pendingCheckpoint: {
+          id: "cp-1",
+          phase: "Initiator Check",
+          title: "Verify before PR & ArgoCD sync",
+          prompt:
+            "Coding and review passed (0 blocking issues). Inspect the diff and approve to submit PR, wait for CI, auto-merge, and sync ArgoCD.",
+          state: { branch: "feat/checkpoint-gate", changedFiles: 4 },
+          createdAt: Date.now() - 10_000,
+        },
+        phases: [
+          {
+            title: "Coding",
+            timestamp: Date.now() - 80_000,
+            status: "completed",
+            rounds: 2,
+            workers: [
+              {
+                id: "coder",
+                name: "coder",
+                model: "codex/gpt-5.4",
+                status: "completed",
+                duration: "42.0s",
+                outputSnippet: "Implemented checkpoint API and addressed review feedback",
+              },
+            ],
+          },
+          {
+            title: "Review",
+            timestamp: Date.now() - 35_000,
+            status: "completed",
+            rounds: 2,
+            workers: [
+              {
+                id: "reviewer",
+                name: "reviewer",
+                model: "claude-3-7-sonnet",
+                status: "completed",
+                duration: "21.4s",
+                dependsOn: ["coder"],
+                outputSnippet: "All edge cases verified; ready for initiator check",
+              },
+            ],
+          },
+          {
+            title: "Initiator Check",
+            timestamp: Date.now() - 10_000,
+            status: "waiting",
+            workers: [],
+          },
+        ],
+      },
+    },
+  },
+};

@@ -2,7 +2,11 @@ import type { PluginTheme } from "@getpaseo/plugin";
 import { Icon, ScrollView } from "@getpaseo/plugin/client/ui";
 import { useEffect, useMemo, useState } from "react";
 import { Pressable, Text, View, type StyleProp, type ViewStyle } from "react-native";
-import type { WorkflowPhase, WorkflowWorkerItem } from "../shared/types";
+import type {
+  WorkflowCheckpoint,
+  WorkflowPhase,
+  WorkflowWorkerItem,
+} from "../shared/types";
 import { StatusRing } from "./status-ring";
 import {
   monoFontFamily,
@@ -619,9 +623,116 @@ export function resolvePhaseStatus(
   if (currentPhase && currentPhase === phase.title && runStatus === "running") {
     return "running";
   }
+  if (currentPhase && currentPhase === phase.title && runStatus === "waiting") {
+    return "waiting";
+  }
   if (runStatus === "failed" && index === total - 1) return "failed";
   if (runStatus === "cancelled" && index === total - 1) return "cancelled";
   return "completed";
+}
+
+export function CheckpointBanner({
+  theme,
+  checkpoint,
+  compact = false,
+  disabled = false,
+  onApprove,
+  onAbort,
+}: {
+  theme: PluginTheme;
+  checkpoint: WorkflowCheckpoint;
+  compact?: boolean;
+  disabled?: boolean;
+  onApprove?: () => void;
+  onAbort?: () => void;
+}) {
+  const c = theme.colors;
+  return (
+    <View
+      style={{
+        borderRadius: 8,
+        padding: 10,
+        gap: 8,
+        backgroundColor: statusTint(c.statusWarning, c),
+        borderWidth: 1,
+        borderColor: withAlpha(c.statusWarning, 0.42),
+      }}
+    >
+      <View
+        style={{
+          flexDirection: compact ? "column" : "row",
+          alignItems: compact ? "stretch" : "center",
+          justifyContent: "space-between",
+          gap: 8,
+        }}
+      >
+        <View
+          style={{
+            flexDirection: "row",
+            alignItems: "center",
+            flexWrap: "wrap",
+            gap: 6,
+            flex: 1,
+            minWidth: 0,
+          }}
+        >
+          <Icon name="Clock" size={14} color={c.statusWarning} />
+          <Text
+            numberOfLines={1}
+            style={{
+              fontSize: 12,
+              lineHeight: 16,
+              fontWeight: "600",
+              color: c.statusWarning,
+              flexShrink: 1,
+            }}
+          >
+            {checkpoint.title || checkpoint.phase || "Waiting for initiator"}
+          </Text>
+          <MetaChip theme={theme} label={checkpoint.id} />
+        </View>
+
+        {onApprove || onAbort ? (
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+            {onApprove ? (
+              <ActionButton
+                theme={theme}
+                title="Approve"
+                icon="Check"
+                variant="primary"
+                compact={compact}
+                disabled={disabled}
+                onPress={onApprove}
+              />
+            ) : null}
+            {onAbort ? (
+              <ActionButton
+                theme={theme}
+                title="Abort"
+                icon="X"
+                variant="danger"
+                compact={compact}
+                disabled={disabled}
+                onPress={onAbort}
+              />
+            ) : null}
+          </View>
+        ) : null}
+      </View>
+
+      <Text
+        selectable
+        numberOfLines={8}
+        style={{
+          fontSize: 11.5,
+          lineHeight: 17,
+          color: c.foreground,
+        }}
+      >
+        {checkpoint.prompt}
+      </Text>
+    </View>
+  );
 }
 
 function GateBox({

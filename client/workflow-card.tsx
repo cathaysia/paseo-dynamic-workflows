@@ -6,6 +6,7 @@ import { Text, View } from "react-native";
 import {
   cancelWorkflowRpc,
   deleteWorkflowRpc,
+  respondWorkflowRpc,
   retryAgentRpc,
   watchWorkflowCardSub,
 } from "../shared/contracts";
@@ -18,6 +19,7 @@ import { WorkflowSourceButton } from "./workflow-source";
 import {
   ActionButton,
   CachePill,
+  CheckpointBanner,
   MetaChip,
   StageView,
   StageViewToggle,
@@ -99,6 +101,7 @@ function WorkflowTimelineCardBody({
 
   const cancelWorkflow = useRpc(cancelWorkflowRpc);
   const retryAgent = useRpc(retryAgentRpc);
+  const respondWorkflow = useRpc(respondWorkflowRpc);
   const deleteWorkflow = useRpc(deleteWorkflowRpc);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -107,6 +110,7 @@ function WorkflowTimelineCardBody({
   );
 
   const runStatus = data.status as SemanticStatus;
+  const isActive = data.status === "running" || data.status === "waiting";
   const accentSignal = statusTextColor(c, runStatus);
 
   const phases = data.phases ?? [];
@@ -127,10 +131,10 @@ function WorkflowTimelineCardBody({
 
   const progressPct = useMemo(() => {
     if (data.status === "completed") return 100;
-    if (phases.length === 0) return data.status === "running" ? 15 : 0;
+    if (phases.length === 0) return isActive ? 15 : 0;
     const raw = Math.round((completedStages / phases.length) * 100);
-    return data.status === "running" ? Math.max(12, raw) : raw;
-  }, [data.status, phases.length, completedStages]);
+    return isActive ? Math.max(12, raw) : raw;
+  }, [data.status, isActive, phases.length, completedStages]);
 
   const elapsed = formatElapsed(data.startedAt, data.completedAt);
   const hasFailedGate = phases.some((p) => p.gate?.status === "failed");
@@ -177,6 +181,32 @@ function WorkflowTimelineCardBody({
     }
   }, [busyAction, deleteWorkflow, data.runId]);
 
+  const handleRespondCheckpoint = useCallback(
+    async (action: "resume" | "abort") => {
+      if (busyAction || !data.pendingCheckpoint) return;
+      setActionError(null);
+      setBusyAction(`checkpoint-${action}`);
+      try {
+        await respondWorkflow({
+          runId: data.runId,
+          checkpointId: data.pendingCheckpoint.id,
+          action,
+          response:
+            action === "resume"
+              ? { approved: true, action: "approve" }
+              : undefined,
+          reason:
+            action === "abort" ? "Aborted from workflow card" : undefined,
+        });
+      } catch (err) {
+        setActionError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setBusyAction(null);
+      }
+    },
+    [busyAction, data.pendingCheckpoint, data.runId, respondWorkflow]
+  );
+
   const displayTitle = data.title?.trim() || data.runId;
   const showRunIdPill = Boolean(data.title?.trim() && data.title.trim() !== data.runId);
 
@@ -192,7 +222,9 @@ function WorkflowTimelineCardBody({
         },
         data.status === "failed"
           ? { borderWidth: 1, borderColor: withAlpha(c.statusDanger, 0.45) }
-          : raisedRing(c),
+          : data.status === "waiting"
+            ? { borderWidth: 1, borderColor: withAlpha(c.statusWarning, 0.45) }
+            : raisedRing(c),
       ]}
     >
       <View
@@ -319,7 +351,7 @@ function WorkflowTimelineCardBody({
             theme={theme}
             compact={compact}
           />
-          {data.status === "running" ? (
+          {isActive ? (
             <ActionButton
               theme={theme}
               title={busyAction === "cancel" ? "Stopping…" : "Stop"}
@@ -358,9 +390,11 @@ function WorkflowTimelineCardBody({
             backgroundColor:
               data.status === "failed"
                 ? c.statusDanger
-                : data.status === "completed"
-                  ? c.statusSuccess
-                  : c.accent,
+                : data.status === "waiting"
+                  ? c.statusWarning
+                  : data.status === "completed"
+                    ? c.statusSuccess
+                    : c.accent,
           }}
         />
       </View>
@@ -379,6 +413,17 @@ function WorkflowTimelineCardBody({
           onRetryAgent={(agentName) => void handleRetryAgent(agentName)}
           onRetryRun={data.error ? undefined : () => void handleRetryAgent("")}
         />
+
+        {data.status === "waiting" && data.pendingCheckpoint ? (
+          <CheckpointBanner
+            theme={theme}
+            checkpoint={data.pendingCheckpoint}
+            compact={compact}
+            disabled={busyAction !== null}
+            onApprove={() => void handleRespondCheckpoint("resume")}
+            onAbort={() => void handleRespondCheckpoint("abort")}
+          />
+        ) : null}
 
         {data.error ? (
           <View

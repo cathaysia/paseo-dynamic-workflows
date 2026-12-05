@@ -88,6 +88,7 @@ export class WorkflowCache {
       "ALTER TABLE workflow_runs ADD COLUMN parent_agent_id TEXT;",
       "ALTER TABLE workflow_runs ADD COLUMN timeline_card_id TEXT;",
       "ALTER TABLE workflow_runs ADD COLUMN owner_pid INTEGER;",
+      "ALTER TABLE workflow_runs ADD COLUMN checkpoint_json TEXT;",
     ];
     for (const sql of migrations) {
       try {
@@ -238,8 +239,8 @@ export class WorkflowCache {
       INSERT INTO workflow_runs (
         id, title, script_path, workspace_id, parent_agent_id, status, current_phase,
         phases_json, reports_json, artifacts_json, result_json, error,
-        cached_steps, live_steps, started_at, completed_at, input_json, owner_pid
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        cached_steps, live_steps, started_at, completed_at, input_json, owner_pid, checkpoint_json
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
         title = COALESCE(excluded.title, workflow_runs.title),
         script_path = COALESCE(excluded.script_path, workflow_runs.script_path),
@@ -256,9 +257,11 @@ export class WorkflowCache {
         live_steps = excluded.live_steps,
         completed_at = excluded.completed_at,
         input_json = COALESCE(excluded.input_json, workflow_runs.input_json),
-        owner_pid = excluded.owner_pid
+        owner_pid = excluded.owner_pid,
+        checkpoint_json = excluded.checkpoint_json
     `);
 
+    const isActive = status.status === "running" || status.status === "waiting";
     stmt.run(
       status.runId,
       status.title ?? null,
@@ -277,7 +280,8 @@ export class WorkflowCache {
       status.startedAt,
       status.completedAt ?? null,
       inputJson,
-      status.status === "running" ? process.pid : null
+      isActive ? process.pid : null,
+      status.pendingCheckpoint ? JSON.stringify(status.pendingCheckpoint) : null
     );
 
     this.emitChange({
@@ -291,12 +295,17 @@ export class WorkflowCache {
     // The cache can be shared by plugin processes. Only a known, exited owner
     // establishes interruption, so legacy rows without ownership stay intact.
     const rows = this.db.prepare(
-      "SELECT id, owner_pid, phases_json FROM workflow_runs WHERE status = 'running' AND owner_pid > 0"
-    ).all() as Array<{ id: string; owner_pid: number; phases_json: string }>;
+      "SELECT id, status, owner_pid, phases_json FROM workflow_runs WHERE status IN ('running', 'waiting') AND owner_pid > 0"
+    ).all() as Array<{
+      id: string;
+      status: string;
+      owner_pid: number;
+      phases_json: string;
+    }>;
     const update = this.db.prepare(`
       UPDATE workflow_runs
-      SET status = 'failed', completed_at = ?, error = ?, phases_json = ?, owner_pid = NULL
-      WHERE id = ? AND status = 'running' AND owner_pid = ?
+      SET status = 'failed', completed_at = ?, error = ?, phases_json = ?, owner_pid = NULL, checkpoint_json = NULL
+      WHERE id = ? AND status IN ('running', 'waiting') AND owner_pid = ?
     `);
     for (const row of rows) {
       try {
@@ -308,7 +317,9 @@ export class WorkflowCache {
 
       const phases: WorkflowRunStatus["phases"] = JSON.parse(row.phases_json);
       for (const phase of phases) {
-        if (phase.status === "running") phase.status = "failed";
+        if (phase.status === "running" || phase.status === "waiting") {
+          phase.status = "failed";
+        }
         for (const worker of phase.workers ?? []) {
           if (worker.status === "running") worker.status = "failed";
         }
@@ -316,9 +327,13 @@ export class WorkflowCache {
           phase.gate.status = "interrupted";
         }
       }
+      const errorMessage =
+        row.status === "waiting"
+          ? "Workflow interrupted while waiting for initiator checkpoint"
+          : "Workflow interrupted before completion";
       const result = update.run(
         Date.now(),
-        "Workflow interrupted before completion",
+        errorMessage,
         JSON.stringify(phases),
         row.id,
         row.owner_pid
@@ -460,6 +475,9 @@ export class WorkflowCache {
       phases: JSON.parse(row.phases_json),
       reports: JSON.parse(row.reports_json),
       artifacts: row.artifacts_json ? JSON.parse(row.artifacts_json) : undefined,
+      pendingCheckpoint: row.checkpoint_json
+        ? JSON.parse(row.checkpoint_json)
+        : undefined,
       result: row.result_json ? JSON.parse(row.result_json) : undefined,
       error: row.error || undefined,
       cachedStepsCount: row.cached_steps,

@@ -127,3 +127,61 @@ const check = await zx(async ({ $, fetch, retry }) => {
 
 return { meta, check };
 ```
+
+---
+
+## 5. Initiator Checkpoint & Release Pipeline (`parent.ask` + Hot Redo / Replace)
+
+Pause after coding and review so the initiating parent agent can verify changes before high-impact release steps (PR submission, CI wait, auto-merge, ArgoCD sync). If issues appear, the parent can return `{ action: "revise", feedback }` to loop back reusing the warm `coder` session, `action: "inject"` to run an ad-hoc fix step before re-checking, or `action: "replace"` to change the remaining release pipeline without replaying earlier steps:
+
+```ts
+const coder = agent("coder");
+const reviewer = agent("reviewer");
+
+let feedback = "";
+while (true) {
+  await phase("Coding", () =>
+    coder.ask(feedback ? `Address feedback:\n${feedback}` : "Implement the requested feature.")
+  );
+
+  const review = await phase("Review", () =>
+    reviewer.ask<{ ok: boolean; summary: string; issues: string[] }>(
+      "Review the current git diff for bugs and regressions. Return JSON.",
+      { cache: false }
+    )
+  );
+
+  if (!review.ok) {
+    feedback = review.issues.join("\n");
+    continue;
+  }
+
+  const decision = await phase("Initiator Check", ({ parent }) =>
+    parent.ask<{ action: "approve" | "revise" | "abort"; feedback?: string }>(
+      `Review passed:\n${review.summary}\nVerify changes and respond via respond_dynamic_workflow.`,
+      { title: "Initiator Verification", state: { review } }
+    )
+  );
+
+  if (decision.action === "approve") break;
+  if (decision.action === "abort") return { aborted: true, reason: decision.feedback };
+  feedback = decision.feedback ?? "Please revise the implementation.";
+}
+
+await phase("Submit PR & Wait for CI", async ({ zx }) => {
+  await zx(async ({ $ }) => {
+    await $`gh pr create --fill`;
+    await $`gh pr checks --watch`;
+  });
+});
+
+await phase("Auto Merge & Sync ArgoCD", async ({ zx }) => {
+  await zx(async ({ $ }) => {
+    await $`gh pr merge --auto --squash`;
+    await $`argocd app sync my-app`;
+    await $`argocd app wait my-app --health`;
+  });
+});
+
+return { released: true };
+```

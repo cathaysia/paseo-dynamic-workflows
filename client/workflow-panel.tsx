@@ -13,6 +13,7 @@ import {
   cancelWorkflowRpc,
   deleteWorkflowRpc,
   listWorkflowsRpc,
+  respondWorkflowRpc,
   retryAgentRpc,
   runWorkflowRpc,
 } from "../shared/contracts";
@@ -21,6 +22,7 @@ import { WorkflowSourceButton } from "./workflow-source";
 import {
   ActionButton,
   CachePill,
+  CheckpointBanner,
   MetaChip,
   StageView,
   StageViewToggle,
@@ -57,6 +59,11 @@ export interface WorkflowTopologyViewerProps {
   }) => Promise<void> | void;
   onCancelRun?: (runId: string) => Promise<void> | void;
   onRetryAgent?: (runId: string, agentName: string) => Promise<void> | void;
+  onRespondCheckpoint?: (
+    runId: string,
+    checkpointId: string,
+    action: "resume" | "abort"
+  ) => Promise<void> | void;
   onDeleteRun?: (runId: string) => Promise<void> | void;
   launching?: boolean;
   workspaceLabel?: string;
@@ -182,6 +189,7 @@ export function WorkflowTopologyViewer({
   onLaunchWorkflow,
   onCancelRun,
   onRetryAgent,
+  onRespondCheckpoint,
   onDeleteRun,
   launching = false,
   workspaceLabel,
@@ -210,7 +218,7 @@ export function WorkflowTopologyViewer({
     let completed = 0;
     let failed = 0;
     for (const r of runs) {
-      if (r.status === "running") running++;
+      if (r.status === "running" || r.status === "waiting") running++;
       else if (r.status === "completed") completed++;
       else if (r.status === "failed" || r.status === "cancelled") failed++;
     }
@@ -220,7 +228,13 @@ export function WorkflowTopologyViewer({
   const filteredRuns = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return runs.filter((run) => {
-      if (filterStatus === "running" && run.status !== "running") return false;
+      if (
+        filterStatus === "running" &&
+        run.status !== "running" &&
+        run.status !== "waiting"
+      ) {
+        return false;
+      }
       if (filterStatus === "completed" && run.status !== "completed") return false;
       if (
         filterStatus === "failed" &&
@@ -904,7 +918,9 @@ export function WorkflowTopologyViewer({
                     theme={theme}
                     compact={compact}
                   />
-                  {selectedRun.status === "running" && onCancelRun ? (
+                  {(selectedRun.status === "running" ||
+                    selectedRun.status === "waiting") &&
+                  onCancelRun ? (
                     <ActionButton
                       theme={theme}
                       title={busyAction === "cancel" ? "Stopping…" : "Stop Run"}
@@ -919,7 +935,9 @@ export function WorkflowTopologyViewer({
                       }
                     />
                   ) : null}
-                  {selectedRun.status !== "running" && onRetryAgent ? (
+                  {selectedRun.status !== "running" &&
+                  selectedRun.status !== "waiting" &&
+                  onRetryAgent ? (
                     <ActionButton
                       theme={theme}
                       title={busyAction === "retry" ? "Retrying…" : "Retry"}
@@ -1180,6 +1198,40 @@ export function WorkflowTopologyViewer({
                   }
                 />
               </View>
+
+              {selectedRun.status === "waiting" &&
+              selectedRun.pendingCheckpoint ? (
+                <CheckpointBanner
+                  theme={theme}
+                  checkpoint={selectedRun.pendingCheckpoint}
+                  compact={compact}
+                  disabled={busyAction !== null}
+                  onApprove={
+                    onRespondCheckpoint
+                      ? () =>
+                          void runAction("checkpoint-approve", () =>
+                            onRespondCheckpoint(
+                              selectedRun.runId,
+                              selectedRun.pendingCheckpoint!.id,
+                              "resume"
+                            )
+                          )
+                      : undefined
+                  }
+                  onAbort={
+                    onRespondCheckpoint
+                      ? () =>
+                          void runAction("checkpoint-abort", () =>
+                            onRespondCheckpoint(
+                              selectedRun.runId,
+                              selectedRun.pendingCheckpoint!.id,
+                              "abort"
+                            )
+                          )
+                      : undefined
+                  }
+                />
+              ) : null}
 
               {selectedRun.error ? (
                 <View
@@ -1579,6 +1631,7 @@ export function ConnectedWorkflowInspector({
   const runWorkflow = useRpc(runWorkflowRpc);
   const cancelWorkflow = useRpc(cancelWorkflowRpc);
   const retryAgent = useRpc(retryAgentRpc);
+  const respondWorkflow = useRpc(respondWorkflowRpc);
   const deleteWorkflow = useRpc(deleteWorkflowRpc);
 
   const runsQuery = useQuery({
@@ -1586,8 +1639,10 @@ export function ConnectedWorkflowInspector({
     queryFn: () => listWorkflows({ limit: 30 }),
     refetchInterval: (query) => {
       const list = query.state.data;
-      const hasRunning = list?.some((r) => r.status === "running");
-      return hasRunning ? 3_000 : 15_000;
+      const hasActive = list?.some(
+        (r) => r.status === "running" || r.status === "waiting"
+      );
+      return hasActive ? 3_000 : 15_000;
     },
   });
 
@@ -1624,6 +1679,7 @@ export function ConnectedWorkflowInspector({
     const agentRuns = runs.filter((r) => r.parentAgentId === parentAgentId);
     if (agentRuns.length === 0) return null;
     return (
+      agentRuns.find((r) => r.status === "waiting")?.runId ??
       agentRuns.find((r) => r.status === "running")?.runId ??
       agentRuns[0].runId
     );
@@ -1647,6 +1703,20 @@ export function ConnectedWorkflowInspector({
       }}
       onRetryAgent={async (runId, agentName) => {
         await retryAgent({ runId, agentName });
+        await invalidate();
+      }}
+      onRespondCheckpoint={async (runId, checkpointId, action) => {
+        await respondWorkflow({
+          runId,
+          checkpointId,
+          action,
+          response:
+            action === "resume"
+              ? { approved: true, action: "approve" }
+              : undefined,
+          reason:
+            action === "abort" ? "Aborted from workflow inspector" : undefined,
+        });
         await invalidate();
       }}
       onDeleteRun={async (runId) => {
