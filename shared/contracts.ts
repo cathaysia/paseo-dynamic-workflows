@@ -21,6 +21,17 @@ export const getWorkflowStatusRpc = defineRpc({
   output: WorkflowRunStatusSchema.nullable(),
 });
 
+export const getWorkflowSourceRpc = defineRpc({
+  name: "workflow.source",
+  input: z.object({
+    runId: z.string().min(1),
+  }),
+  output: z.object({
+    source: z.string(),
+    path: z.string().optional(),
+  }).nullable(),
+});
+
 export const listWorkflowsRpc = defineRpc({
   name: "workflow.list",
   input: z.object({

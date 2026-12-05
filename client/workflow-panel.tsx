@@ -17,6 +17,7 @@ import {
   runWorkflowRpc,
 } from "../shared/contracts";
 import type { WorkflowRunStatus } from "../shared/types";
+import { WorkflowSourceButton } from "./workflow-source";
 import {
   ActionButton,
   CachePill,
@@ -897,6 +898,12 @@ export function WorkflowTopologyViewer({
                     gap: 6,
                   }}
                 >
+                  <WorkflowSourceButton
+                    key={selectedRun.runId}
+                    runId={selectedRun.runId}
+                    theme={theme}
+                    compact={compact}
+                  />
                   {selectedRun.status === "running" && onCancelRun ? (
                     <ActionButton
                       theme={theme}

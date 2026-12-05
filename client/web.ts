@@ -1,4 +1,5 @@
 import { Linking, Platform } from "react-native";
+import firaCodeFont from "@fontsource/fira-code/files/fira-code-latin-400-normal.woff2" with { type: "bytes" };
 
 // Exact Paseo StatusRing timing & opacity constants.
 export const STATUS_RING_PERIOD_MS = 900;
@@ -71,6 +72,47 @@ export async function openExternal(url: string): Promise<void> {
     return;
   }
   await Linking.openURL(url);
+}
+
+interface WorkflowFontFace {
+  load(): Promise<WorkflowFontFace>;
+}
+
+type WorkflowFontFaceConstructor = new (
+  family: string,
+  source: string | Uint8Array,
+  descriptors: { weight: string; display: "swap" }
+) => WorkflowFontFace;
+
+let workflowSourceFontPromise: Promise<void> | undefined;
+
+export async function loadWorkflowSourceFont(): Promise<void> {
+  if (Platform.OS !== "web") return;
+
+  const g = globalThis as unknown as {
+    FontFace?: WorkflowFontFaceConstructor;
+    document?: { fonts?: { add(font: WorkflowFontFace): unknown } };
+  };
+  const FontFace = g.FontFace;
+  const fontSet = g.document?.fonts;
+  if (!FontFace || !fontSet) {
+    throw new Error("Custom fonts are unavailable on this client.");
+  }
+
+  workflowSourceFontPromise ??= (async () => {
+    // Paseo embeds byte imports in its JavaScript bundle; Vite serves an asset URL.
+    const face = await new FontFace(
+      "Workflow Fira Code",
+      typeof firaCodeFont === "string" ? `url(${firaCodeFont})` : firaCodeFont,
+      { weight: "400", display: "swap" }
+    ).load();
+    fontSet.add(face);
+  })().catch((error: unknown) => {
+    workflowSourceFontPromise = undefined;
+    throw error;
+  });
+
+  await workflowSourceFontPromise;
 }
 
 /**

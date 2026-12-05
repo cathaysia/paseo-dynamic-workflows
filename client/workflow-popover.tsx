@@ -1,4 +1,5 @@
 import type { PluginTheme } from "@getpaseo/plugin";
+import { WorkflowSourceButton } from "./workflow-source";
 import { useRpc, useSubscription } from "@getpaseo/plugin/client";
 import { Icon, copyText, useToast } from "@getpaseo/plugin/client/ui";
 import { useCallback, useEffect, useMemo, useState } from "react";
@@ -314,6 +315,12 @@ function PopoverWorkflowCard({
               onChange={setViewMode}
             />
           ) : null}
+          <WorkflowSourceButton
+            key={run.runId}
+            runId={run.runId}
+            theme={theme}
+            compact={compact}
+          />
           {isRunning ? (
             <ActionButton
               theme={theme}

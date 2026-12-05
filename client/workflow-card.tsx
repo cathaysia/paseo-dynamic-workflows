@@ -10,6 +10,7 @@ import {
 } from "../shared/contracts";
 import type { WorkflowTimelineData } from "../shared/timeline";
 import { StatusRing } from "./status-ring";
+import { WorkflowSourceButton } from "./workflow-source";
 import {
   ActionButton,
   CachePill,
@@ -278,6 +279,12 @@ export function WorkflowTimelineCard({
             theme={theme}
             mode={viewMode}
             onChange={setViewMode}
+          />
+          <WorkflowSourceButton
+            key={data.runId}
+            runId={data.runId}
+            theme={theme}
+            compact={compact}
           />
           {data.status === "running" ? (
             <ActionButton

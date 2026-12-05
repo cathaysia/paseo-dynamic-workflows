@@ -6,6 +6,7 @@ import {
   cancelWorkflowRpc,
   deleteWorkflowRpc,
   getWorkflowStatusRpc,
+  getWorkflowSourceRpc,
   listWorkflowsRpc,
   retryAgentRpc,
   runWorkflowRpc,
@@ -21,6 +22,7 @@ import { createWorkflowAgentTools } from "./server/agent-tools";
 import { WorkflowCache } from "./server/engine/cache";
 import { WorkflowRunner } from "./server/engine/runner";
 import { applyWorkflowSessionOpen } from "./server/session-hook";
+import { readWorkflowSource } from "./server/source";
 import {
   createAgentWorkflowsSubscriptionHandler,
   createWorkflowSummariesSubscriptionHandler,
@@ -75,6 +77,10 @@ export default function contribute(server: PluginServerContext) {
 
   server.handle(getWorkflowStatusRpc, async (input) => {
     return cache.getRun(input.runId);
+  });
+
+  server.handle(getWorkflowSourceRpc, async (input) => {
+    return readWorkflowSource(cache.getRunInput(input.runId));
   });
 
   server.handle(listWorkflowsRpc, async (input) => {

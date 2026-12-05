@@ -1,13 +1,135 @@
-import type { ReactNode } from "react";
-import { ScrollView, TextInput } from "react-native";
+import type { PluginTheme } from "@getpaseo/plugin";
+import type { ModalContentProps, ModalProps } from "@getpaseo/plugin/client/ui";
+import { createContext, useContext, type ReactNode } from "react";
+import {
+  Modal as NativeModal,
+  Pressable,
+  ScrollView,
+  Text,
+  TextInput,
+  View,
+} from "react-native";
 
 export { ScrollView, TextInput };
+
+export const StorybookThemeContext = createContext<PluginTheme | undefined>(
+  undefined
+);
+
+function ModalContent({
+  children,
+  style,
+  contentContainerStyle,
+  scrollable = true,
+}: ModalContentProps) {
+  return scrollable ? (
+    <ScrollView
+      style={[{ flex: 1, minHeight: 0 }, style]}
+      contentContainerStyle={[
+        { padding: 24, gap: 16 },
+        contentContainerStyle,
+      ]}
+    >
+      {children}
+    </ScrollView>
+  ) : (
+    <View style={[{ flex: 1, minHeight: 0 }, style]}>
+      <View
+        style={[
+          { flex: 1, minHeight: 0, padding: 24, gap: 16 },
+          contentContainerStyle,
+        ]}
+      >
+        {children}
+      </View>
+    </View>
+  );
+}
+
+function MockModal({ title, icon, open, onOpenChange, children }: ModalProps) {
+  const colors = useContext(StorybookThemeContext)?.colors;
+  return (
+    <NativeModal
+      transparent
+      visible={open}
+      onRequestClose={() => onOpenChange(false)}
+    >
+      <View
+        style={{
+          flex: 1,
+          alignItems: "center",
+          justifyContent: "center",
+          padding: 16,
+        }}
+      >
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="Close modal backdrop"
+          onPress={() => onOpenChange(false)}
+          style={{
+            position: "absolute",
+            inset: 0,
+            backgroundColor: "rgba(0, 0, 0, 0.55)",
+          }}
+        />
+        <View
+          accessibilityLabel={title}
+          style={{
+            width: "100%",
+            maxWidth: 900,
+            height: "80%",
+            maxHeight: 720,
+            borderRadius: 10,
+            overflow: "hidden",
+            backgroundColor: colors?.surface1 ?? "#fff",
+          }}
+        >
+          <View
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 8,
+              padding: 16,
+              borderBottomWidth: 1,
+              borderBottomColor: colors?.border,
+            }}
+          >
+            {icon}
+            <Text
+              accessibilityRole="header"
+              style={{
+                flex: 1,
+                fontWeight: "600",
+                color: colors?.foreground,
+              }}
+            >
+              {title}
+            </Text>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Close modal"
+              onPress={() => onOpenChange(false)}
+              style={{ padding: 6 }}
+            >
+              <Icon name="X" color={colors?.foreground} />
+            </Pressable>
+          </View>
+          {children}
+        </View>
+      </View>
+    </NativeModal>
+  );
+}
+
+export const Modal = Object.assign(MockModal, { Content: ModalContent });
 
 export async function copyText(text: string): Promise<void> {
   const nav = (globalThis as any).navigator;
   if (nav?.clipboard?.writeText) {
     await nav.clipboard.writeText(text);
+    return;
   }
+  throw new Error("Clipboard is unavailable");
 }
 
 export function useToast() {
@@ -22,6 +144,13 @@ export function useToast() {
 }
 
 const ICON_PATHS: Record<string, ReactNode> = {
+  X: <path d="m18 6-12 12M6 6l12 12" />,
+  Copy: (
+    <>
+      <rect width="14" height="14" x="8" y="8" rx="2" />
+      <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+    </>
+  ),
   Workflow: (
     <>
       <rect width="8" height="8" x="3" y="3" rx="2" />

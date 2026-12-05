@@ -1,6 +1,9 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import { PluginRpcProvider } from "@getpaseo/plugin/client/host";
 import type { Preview } from "@storybook/react-vite";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { useState } from "react";
+import { StorybookThemeContext } from "./paseo-ui-mock";
 
 /** Official Paseo default dark theme (subtle teal-green charcoal + forest emerald). */
 export const paseoDarkTheme: PluginTheme = {
@@ -42,41 +45,58 @@ export const mockPaseoTheme = paseoDarkTheme;
 const preview: Preview = {
   decorators: [
     (Story, context) => {
+      const [queryClient] = useState(() => new QueryClient());
       const theme = (context.args as any)?.theme ?? paseoDarkTheme;
       const bg = theme?.colors?.surface0 ?? "#181B1A";
       return (
-        <PluginRpcProvider
-          invoke={async (method: string, input: unknown) => {
-            console.log("[Storybook Mock RPC]", method, input);
-            return { success: true };
-          }}
-          subscribe={() => {
-            const release = () => {};
-            return Object.assign(release, {
-              ready: Promise.resolve(),
-              release: async () => {},
-            });
-          }}
-        >
-          <div
-            style={{
-              minHeight: "100vh",
-              backgroundColor: bg,
-              color: theme?.colors?.foreground ?? "#FAFAFA",
-              padding: context.title.startsWith("Timeline/") ? 24 : 0,
-            }}
-          >
-            <div
-              style={
-                context.title.startsWith("Timeline/")
-                  ? { maxWidth: 820, margin: "0 auto" }
-                  : { height: "100vh", display: "flex", flexDirection: "column" }
-              }
+        <QueryClientProvider client={queryClient}>
+          <StorybookThemeContext.Provider value={theme}>
+            <PluginRpcProvider
+              invoke={async (method: string, input: unknown) => {
+                console.log("[Storybook Mock RPC]", method, input);
+                if (method === "workflow.source") {
+                  return {
+                    path: ".paseo/workflows/security-scan.ts",
+                    source: [
+                      'phase("Review");',
+                      'const findings = await agent("reviewer").ask<string>("Review the changes.");',
+                      "report(findings);",
+                      'return { status: "reviewed", findings };',
+                      "",
+                    ].join("\n"),
+                  };
+                }
+                return { success: true };
+              }}
+              subscribe={() => {
+                const release = () => {};
+                return Object.assign(release, {
+                  ready: Promise.resolve(),
+                  release: async () => {},
+                });
+              }}
             >
-              <Story />
-            </div>
-          </div>
-        </PluginRpcProvider>
+              <div
+                style={{
+                  minHeight: "100vh",
+                  backgroundColor: bg,
+                  color: theme?.colors?.foreground ?? "#FAFAFA",
+                  padding: context.title.startsWith("Timeline/") ? 24 : 0,
+                }}
+              >
+                <div
+                  style={
+                    context.title.startsWith("Timeline/")
+                      ? { maxWidth: 820, margin: "0 auto" }
+                      : { height: "100vh", display: "flex", flexDirection: "column" }
+                  }
+                >
+                  <Story />
+                </div>
+              </div>
+            </PluginRpcProvider>
+          </StorybookThemeContext.Provider>
+        </QueryClientProvider>
       );
     },
   ],

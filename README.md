@@ -67,6 +67,8 @@ paseo plugin add .
 
 In Paseo, open the **Workflows** icon on the sidebar, or type `/workflow` in any chat session.
 
+Use **Source** on a workflow card or in the Workflows panel to view and copy its TypeScript source with Shiki highlighting. Inline workflows show their saved script; file-based workflows show the current file contents.
+
 ---
 
 ## Visual Preview with Storybook
