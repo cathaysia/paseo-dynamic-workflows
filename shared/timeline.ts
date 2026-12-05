@@ -20,6 +20,13 @@ export const WorkflowTimelineDataSchema = z.object({
   result: z.any().optional(),
   error: z.string().optional(),
   artifacts: z.array(WorkflowArtifactItemSchema).optional(),
+  superseded: z.boolean().optional(),
 });
 
 export type WorkflowTimelineData = z.infer<typeof WorkflowTimelineDataSchema>;
+
+export function shouldRenderWorkflowTimelineCard(
+  data: Pick<WorkflowTimelineData, "superseded">
+): boolean {
+  return data.superseded !== true;
+}

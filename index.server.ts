@@ -103,6 +103,7 @@ export default function contribute(server: PluginServerContext) {
   server.handle(deleteWorkflowRpc, async (input) => {
     await runner.cancel(input.runId);
     cache.deleteRun(input.runId);
+    runner.forgetRun(input.runId);
     return { success: true };
   });
 
@@ -121,6 +122,16 @@ export default function contribute(server: PluginServerContext) {
     async ({ request }) => {
       await settingsReady;
       return applyWorkflowSessionOpen(request, currentSettings, agentTools);
+    }
+  );
+
+  // Paseo's Collapse turns mode folds every row between the turn trigger and
+  // the turn's final assistant reply. Promote workflow cards that landed inside
+  // the folded slice to right after the reply so they stay visible.
+  const removeTurnAfterHook = server.addHook(
+    "agent.turn.after",
+    async ({ agent, turnId }, { paseo }) => {
+      await runner.promoteFoldedTimelineCards(agent.id, paseo, { turnId });
     }
   );
 
@@ -147,6 +158,7 @@ export default function contribute(server: PluginServerContext) {
 
   return () => {
     removeSessionHook();
+    removeTurnAfterHook();
     void unsubscribeSettings();
   };
 }

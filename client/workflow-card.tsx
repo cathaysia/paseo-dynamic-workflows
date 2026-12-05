@@ -8,7 +8,10 @@ import {
   deleteWorkflowRpc,
   retryAgentRpc,
 } from "../shared/contracts";
-import type { WorkflowTimelineData } from "../shared/timeline";
+import {
+  shouldRenderWorkflowTimelineCard,
+  type WorkflowTimelineData,
+} from "../shared/timeline";
 import { StatusRing } from "./status-ring";
 import { WorkflowSourceButton } from "./workflow-source";
 import {
@@ -54,7 +57,14 @@ export interface WorkflowTimelineCardProps {
   };
 }
 
-export function WorkflowTimelineCard({
+export function WorkflowTimelineCard(props: WorkflowTimelineCardProps) {
+  if (!shouldRenderWorkflowTimelineCard(props.item.data)) {
+    return null;
+  }
+  return <WorkflowTimelineCardBody {...props} />;
+}
+
+function WorkflowTimelineCardBody({
   item,
   theme: rawTheme,
   layout,

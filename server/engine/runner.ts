@@ -13,7 +13,6 @@ import { basename, dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import vm from "node:vm";
 import { unrefTimer } from "../timers.ts";
-import type { WorkflowTimelineData } from "../../shared/timeline.ts";
 import type {
   WorkflowPhase,
   WorkflowRunInput,
@@ -34,6 +33,9 @@ import {
   combineProviderAndModel,
   isLikelyModelError,
 } from "./model-resolver.ts";
+import { WorkflowTimelineSync, toTimelineData } from "./timeline-sync.ts";
+
+export { toTimelineData };
 import type {
   AgentConfig,
   AgentInstance,
@@ -215,28 +217,6 @@ export function transpileWorkflowScript(source: string): string {
   return wrapped;
 }
 
-export function toTimelineData(status: WorkflowRunStatus): WorkflowTimelineData {
-  const payload: WorkflowTimelineData = {
-    runId: status.runId,
-    status: status.status,
-    phases: status.phases,
-    reports: status.reports,
-    cachedStepsCount: status.cachedStepsCount,
-    liveStepsCount: status.liveStepsCount,
-    startedAt: status.startedAt,
-  };
-  if (status.title) payload.title = status.title;
-  if (status.scriptPath) payload.scriptPath = status.scriptPath;
-  if (status.currentPhase) payload.currentPhase = status.currentPhase;
-  if (status.completedAt !== undefined) payload.completedAt = status.completedAt;
-  if (status.result !== undefined) payload.result = status.result;
-  if (status.error) payload.error = status.error;
-  if (status.artifacts && status.artifacts.length > 0) {
-    payload.artifacts = status.artifacts;
-  }
-  return JSON.parse(JSON.stringify(payload)) as WorkflowTimelineData;
-}
-
 function formatDuration(ms: number): string {
   if (ms < 1000) return `${Math.max(1, Math.round(ms))}ms`;
   if (ms < 60_000) return `${(ms / 1000).toFixed(1)}s`;
@@ -346,6 +326,7 @@ export interface RetryWorkflowOptions {
 
 export class WorkflowRunner {
   private cache: WorkflowCache;
+  private timelineSync: WorkflowTimelineSync;
   private activeRuns = new Map<
     string,
     {
@@ -358,10 +339,30 @@ export class WorkflowRunner {
 
   constructor(cache?: WorkflowCache) {
     this.cache = cache || new WorkflowCache();
+    this.timelineSync = new WorkflowTimelineSync(
+      this.cache,
+      (runId) => this.activeRuns.get(runId)?.status
+    );
   }
 
   public isRunning(runId: string): boolean {
     return this.activeRuns.has(runId);
+  }
+
+  public promoteFoldedTimelineCards(
+    agentId: string,
+    paseo: PaseoApi,
+    options?: { turnId?: string | null }
+  ): Promise<number> {
+    return this.timelineSync.promoteFoldedCardsAfterTurn(
+      agentId,
+      paseo,
+      options
+    );
+  }
+
+  public forgetRun(runId: string): void {
+    this.timelineSync.forgetRun(runId);
   }
 
   public async cancel(runId: string): Promise<{ success: boolean }> {
@@ -524,23 +525,8 @@ export class WorkflowRunner {
     };
     this.activeRuns.set(runId, activeRunState);
 
-    let timelineChain: Promise<void> = Promise.resolve();
-    const syncTimeline = () => {
-      if (!input.parentAgentId) return timelineChain;
-      const snapshot = toTimelineData(status);
-      timelineChain = timelineChain
-        .then(async () => {
-          await paseo.agents.ref(input.parentAgentId!).timeline.append({
-            type: "plugin",
-            id: `wf-card-${status.runId}`,
-            kind: "workflow-card",
-            version: 1,
-            data: snapshot as any,
-          });
-        })
-        .catch(() => {});
-      return timelineChain;
-    };
+    const syncTimeline = () =>
+      this.timelineSync.syncRun(runId, input.parentAgentId, status, paseo);
 
     const persistAndSync = () => {
       if (activeRunState.cancelled) {
@@ -1324,7 +1310,7 @@ export class WorkflowRunner {
       return {
         runId,
         status: snapshot,
-        promise: timelineChain.then(() => cloneStatus(status)),
+        promise: this.timelineSync.flushRun(runId).then(() => cloneStatus(status)),
       };
     }
 
@@ -1412,7 +1398,7 @@ export class WorkflowRunner {
         status.completedAt = Date.now();
         runSettled = true;
         persistAndSync();
-        await timelineChain;
+        await this.timelineSync.flushRun(runId);
         return status;
       } catch (err: unknown) {
         for (const p of status.phases) {
@@ -1429,7 +1415,7 @@ export class WorkflowRunner {
         status.completedAt = Date.now();
         runSettled = true;
         persistAndSync();
-        await timelineChain;
+        await this.timelineSync.flushRun(runId);
         return status;
       } finally {
         runSettled = true;

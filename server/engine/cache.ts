@@ -86,6 +86,7 @@ export class WorkflowCache {
       "ALTER TABLE workflow_runs ADD COLUMN artifacts_json TEXT;",
       "ALTER TABLE workflow_runs ADD COLUMN workspace_id TEXT;",
       "ALTER TABLE workflow_runs ADD COLUMN parent_agent_id TEXT;",
+      "ALTER TABLE workflow_runs ADD COLUMN timeline_card_id TEXT;",
     ];
     for (const sql of migrations) {
       try {
@@ -281,6 +282,21 @@ export class WorkflowCache {
       runId: status.runId,
       parentAgentId: parentAgentId ?? undefined,
     });
+  }
+
+  public getTimelineCardId(runId: string): string | undefined {
+    const row = this.db
+      .prepare("SELECT timeline_card_id FROM workflow_runs WHERE id = ?")
+      .get(runId) as { timeline_card_id: string | null } | undefined;
+    return nonEmptyString(row?.timeline_card_id);
+  }
+
+  public setTimelineCardId(runId: string, cardId: string): void {
+    const normalized = nonEmptyString(cardId);
+    if (!normalized) return;
+    this.db
+      .prepare("UPDATE workflow_runs SET timeline_card_id = ? WHERE id = ?")
+      .run(normalized, runId);
   }
 
   public getRunInput(runId: string): WorkflowRunInput | null {
