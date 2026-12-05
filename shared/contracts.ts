@@ -1,5 +1,6 @@
 import { defineRpc, defineSubscription } from "@getpaseo/plugin";
 import { z } from "zod";
+import { WorkflowTimelineDataSchema } from "./timeline.ts";
 import {
   AgentWorkflowsEventSchema,
   WorkflowRunInputSchema,
@@ -83,4 +84,13 @@ export const watchAgentWorkflowsSub = defineSubscription({
     agentId: z.string().min(1),
   }),
   event: AgentWorkflowsEventSchema,
+});
+
+export const watchWorkflowCardSub = defineSubscription({
+  name: "workflow.card-watch",
+  input: z.object({
+    runId: z.string().min(1),
+    agentId: z.string().min(1),
+  }),
+  event: WorkflowTimelineDataSchema.nullable(),
 });

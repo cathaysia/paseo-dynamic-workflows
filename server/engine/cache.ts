@@ -87,6 +87,7 @@ export class WorkflowCache {
       "ALTER TABLE workflow_runs ADD COLUMN workspace_id TEXT;",
       "ALTER TABLE workflow_runs ADD COLUMN parent_agent_id TEXT;",
       "ALTER TABLE workflow_runs ADD COLUMN timeline_card_id TEXT;",
+      "ALTER TABLE workflow_runs ADD COLUMN owner_pid INTEGER;",
     ];
     for (const sql of migrations) {
       try {
@@ -237,8 +238,8 @@ export class WorkflowCache {
       INSERT INTO workflow_runs (
         id, title, script_path, workspace_id, parent_agent_id, status, current_phase,
         phases_json, reports_json, artifacts_json, result_json, error,
-        cached_steps, live_steps, started_at, completed_at, input_json
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        cached_steps, live_steps, started_at, completed_at, input_json, owner_pid
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
         title = COALESCE(excluded.title, workflow_runs.title),
         script_path = COALESCE(excluded.script_path, workflow_runs.script_path),
@@ -254,7 +255,8 @@ export class WorkflowCache {
         cached_steps = excluded.cached_steps,
         live_steps = excluded.live_steps,
         completed_at = excluded.completed_at,
-        input_json = COALESCE(excluded.input_json, workflow_runs.input_json)
+        input_json = COALESCE(excluded.input_json, workflow_runs.input_json),
+        owner_pid = excluded.owner_pid
     `);
 
     stmt.run(
@@ -274,7 +276,8 @@ export class WorkflowCache {
       status.liveStepsCount,
       status.startedAt,
       status.completedAt ?? null,
-      inputJson
+      inputJson,
+      status.status === "running" ? process.pid : null
     );
 
     this.emitChange({
@@ -282,6 +285,46 @@ export class WorkflowCache {
       runId: status.runId,
       parentAgentId: parentAgentId ?? undefined,
     });
+  }
+
+  public recoverInterruptedRuns(): void {
+    // The cache can be shared by plugin processes. Only a known, exited owner
+    // establishes interruption, so legacy rows without ownership stay intact.
+    const rows = this.db.prepare(
+      "SELECT id, owner_pid, phases_json FROM workflow_runs WHERE status = 'running' AND owner_pid > 0"
+    ).all() as Array<{ id: string; owner_pid: number; phases_json: string }>;
+    const update = this.db.prepare(`
+      UPDATE workflow_runs
+      SET status = 'failed', completed_at = ?, error = ?, phases_json = ?, owner_pid = NULL
+      WHERE id = ? AND status = 'running' AND owner_pid = ?
+    `);
+    for (const row of rows) {
+      try {
+        process.kill(row.owner_pid, 0);
+        continue;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ESRCH") continue;
+      }
+
+      const phases: WorkflowRunStatus["phases"] = JSON.parse(row.phases_json);
+      for (const phase of phases) {
+        if (phase.status === "running") phase.status = "failed";
+        for (const worker of phase.workers ?? []) {
+          if (worker.status === "running") worker.status = "failed";
+        }
+        if (phase.gate?.status === "running") {
+          phase.gate.status = "interrupted";
+        }
+      }
+      const result = update.run(
+        Date.now(),
+        "Workflow interrupted before completion",
+        JSON.stringify(phases),
+        row.id,
+        row.owner_pid
+      );
+      if (result.changes) this.emitChange({ kind: "save", runId: row.id });
+    }
   }
 
   public getTimelineCardId(runId: string): string | undefined {

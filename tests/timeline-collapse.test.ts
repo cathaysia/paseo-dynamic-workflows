@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import { WorkflowCache } from "../server/engine/cache.ts";
+import { createWorkflowCardSubscriptionHandler } from "../server/watchers.ts";
 import { WorkflowRunner } from "../server/engine/runner.ts";
 import {
   WORKFLOW_TIMELINE_KIND,
@@ -388,6 +389,146 @@ describe("turn-collapse fold detection, card ID progression, and render guard", 
 });
 
 describe("WorkflowRunner & WorkflowTimelineSync post-turn promotion", () => {
+  it("shows a persisted failure after the promoted card's timeline connection closes", { timeout: 5_000 }, async (t) => {
+    const workDir = mkdtempSync(join(tmpdir(), "dwf-timeline-closed-"));
+    const dbPath = join(workDir, "cache.sqlite");
+    const cache = new WorkflowCache(dbPath);
+    const runner = new WorkflowRunner(cache);
+    const timeline = new SimulatedPaseoTimeline();
+    const workerStarted = createDeferred<void>();
+    const workerFinished = createDeferred<void>();
+    let clientClosed = false;
+    const rejectedAppends: Record<string, unknown>[] = [];
+
+    const paseo = makeMockPaseo(timeline, {
+      onAppend(item) {
+        if (clientClosed) {
+          rejectedAppends.push(item);
+          throw new Error("Daemon client closed");
+        }
+        return timeline.appendPluginItem(item);
+      },
+      createSubagent: () => ({
+        async send() {},
+        async waitForFinish() {
+          workerStarted.resolve();
+          await workerFinished.promise;
+          if (clientClosed) throw new Error("Daemon client closed");
+          return { status: "idle", lastMessage: "ok" };
+        },
+        async archive() {},
+      }),
+    });
+
+    timeline.pushItem({ type: "user_message", text: "Go" }, "t1");
+    timeline.pushItem({ type: "tool_call", name: "run_dynamic_workflow" }, "t1");
+    const started = runner.start({
+      script: 'phase("Build"); return await agent("worker").ask("Work");',
+      cwd: workDir,
+      parentAgentId: "parent-closed",
+      subagentModel: "claude/sonnet",
+    }, paseo);
+    const settled = started.promise;
+    t.after(async () => {
+      workerFinished.resolve();
+      await settled.catch(() => {});
+      cache.close();
+      rmSync(workDir, { recursive: true, force: true });
+    });
+
+    await workerStarted.promise;
+    timeline.pushItem({ type: "assistant_message", text: "Started" }, "t1");
+    assert.equal(await runner.promoteFoldedTimelineCards("parent-closed", paseo, {
+      turnId: "t1",
+    }), 1);
+
+    clientClosed = true;
+    workerFinished.resolve();
+    assert.equal((await settled).status, "failed");
+
+    const cardId = `wf-card-${started.runId}-p1`;
+    assert.ok(rejectedAppends.some((item) => {
+      const data = WorkflowTimelineDataSchema.parse(item.data);
+      return item.id === cardId && data.runId === started.runId && data.status === "failed";
+    }));
+    assert.equal(cache.getTimelineCardId(started.runId), cardId);
+    const row = timeline.rows.find((row) => row.item.id === cardId);
+    const snapshot = WorkflowTimelineDataSchema.parse(row?.item.data);
+    assert.equal(snapshot.status, "running");
+    const baseRow = timeline.rows.find((row) => row.item.id === `wf-card-${started.runId}`);
+    assert.equal(WorkflowTimelineDataSchema.parse(baseRow?.item.data).superseded, true);
+
+    const reopened = new WorkflowCache(dbPath);
+    t.after(() => reopened.close());
+    const controller = new AbortController();
+    const first = createDeferred<WorkflowTimelineData | null>();
+    const retry = createDeferred<WorkflowTimelineData | null>();
+    const deleted = createDeferred<null>();
+    let initial = true;
+    const subscription = createWorkflowCardSubscriptionHandler(reopened)(
+      { runId: started.runId, agentId: "parent-closed" },
+      {
+        paseo,
+        signal: AbortSignal.any([controller.signal, t.signal]),
+        async push(event) {
+          if (initial) first.resolve(event);
+          else if (event === null) deleted.resolve(event);
+          else retry.resolve(event);
+          initial = false;
+        },
+      }
+    );
+    try {
+      const persisted = await Promise.race([first.promise, subscription]);
+      assert.ok(persisted);
+      assert.equal(persisted.status, "failed");
+      assert.equal(persisted.error, "Daemon client closed");
+      assert.equal(persisted.runId, snapshot.runId);
+      assert.equal(typeof persisted.completedAt, "number");
+
+      const retryWorkerStarted = createDeferred<void>();
+      const retryWorkerFinished = createDeferred<void>();
+      const retryPaseo = makeMockPaseo(timeline, {
+        onAppend() { throw new Error("Daemon client closed"); },
+        createSubagent: () => ({
+          async send() {},
+          async waitForFinish() {
+            retryWorkerStarted.resolve();
+            await retryWorkerFinished.promise;
+            return { status: "idle", lastMessage: "retry succeeded" };
+          },
+          async archive() {},
+        }),
+      });
+      const restarted = new WorkflowRunner(reopened).startRetryAgent(
+        started.runId, "worker", retryPaseo
+      );
+      try {
+        const waiting = await Promise.race([
+          retryWorkerStarted.promise.then(() => true),
+          restarted.promise,
+          subscription,
+        ]);
+        assert.equal(waiting, true, "retried worker should reach waitForFinish");
+        const retried = await Promise.race([retry.promise, subscription]);
+        assert.ok(retried);
+        assert.equal(retried.status, "running");
+        assert.equal(retried.error, undefined);
+        assert.equal(retried.runId, started.runId);
+        assert.equal(reopened.getTimelineCardId(started.runId), cardId);
+      } finally {
+        retryWorkerFinished.resolve();
+        await restarted.promise;
+      }
+
+      reopened.deleteRun(started.runId);
+      assert.equal(await Promise.race([deleted.promise, subscription]), null);
+    } finally {
+      controller.abort();
+      await subscription;
+    }
+  });
+
   it("promotes a synchronously completed workflow card past the assistant reply and keeps subsequent turns idempotent", async (t) => {
     const workDir = mkdtempSync(join(tmpdir(), "dwf-collapse-sync-"));
     const cache = new WorkflowCache(join(workDir, "cache.sqlite"));

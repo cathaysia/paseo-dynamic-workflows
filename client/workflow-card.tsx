@@ -1,5 +1,5 @@
 import type { PluginTheme } from "@getpaseo/plugin";
-import { useRpc } from "@getpaseo/plugin/client";
+import { useRpc, useSubscription } from "@getpaseo/plugin/client";
 import { Icon } from "@getpaseo/plugin/client/ui";
 import { useCallback, useMemo, useState } from "react";
 import { Text, View } from "react-native";
@@ -7,6 +7,7 @@ import {
   cancelWorkflowRpc,
   deleteWorkflowRpc,
   retryAgentRpc,
+  watchWorkflowCardSub,
 } from "../shared/contracts";
 import {
   shouldRenderWorkflowTimelineCard,
@@ -61,7 +62,29 @@ export function WorkflowTimelineCard(props: WorkflowTimelineCardProps) {
   if (!shouldRenderWorkflowTimelineCard(props.item.data)) {
     return null;
   }
-  return <WorkflowTimelineCardBody {...props} />;
+  if (!props.agentId) return <WorkflowTimelineCardBody {...props} />;
+  return (
+    <WatchedWorkflowTimelineCard
+      key={JSON.stringify([props.host?.id, props.agentId, props.item.data.runId])}
+      {...props}
+      agentId={props.agentId}
+    />
+  );
+}
+
+function WatchedWorkflowTimelineCard(
+  props: WorkflowTimelineCardProps & { agentId: string }
+) {
+  const { item, agentId } = props;
+  const [persisted, setPersisted] = useState<WorkflowTimelineData | null>();
+  useSubscription(watchWorkflowCardSub, { runId: item.data.runId, agentId }, setPersisted);
+  if (persisted === null) return null;
+  return (
+    <WorkflowTimelineCardBody
+      {...props}
+      item={{ ...item, data: persisted ?? item.data }}
+    />
+  );
 }
 
 function WorkflowTimelineCardBody({

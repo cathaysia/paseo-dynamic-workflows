@@ -699,11 +699,9 @@ function GateBox({
           <MetaChip
             theme={theme}
             label={
-              gate.status === "pending"
-                ? "pending"
-                : gate.status === "running"
-                  ? "running"
-                  : `exit ${gate.exitCode}`
+              gate.status === "passed" || gate.status === "failed"
+                ? `exit ${gate.exitCode}`
+                : gate.status
             }
             tone={
               gate.status === "passed"
@@ -1299,9 +1297,9 @@ export function StagePipeline({
                       theme={theme}
                       icon="Terminal"
                       label={
-                        phase.gate.status === "pending"
-                          ? "gate pending"
-                          : `exit ${phase.gate.exitCode}`
+                        phase.gate.status === "passed" || phase.gate.status === "failed"
+                          ? `exit ${phase.gate.exitCode}`
+                          : `gate ${phase.gate.status}`
                       }
                       tone={
                         phase.gate.status === "passed"

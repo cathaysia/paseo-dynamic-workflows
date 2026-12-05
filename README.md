@@ -69,6 +69,8 @@ In Paseo, open the **Workflows** icon on the sidebar, or type `/workflow` in any
 
 Use **Source** on a workflow card or in the Workflows panel to view and copy its TypeScript source with Shiki highlighting. Inline workflows show their saved script; file-based workflows show the current file contents.
 
+Timeline cards reconcile with persisted workflow state when they reconnect. After a daemon restart or plugin reload, startup marks unfinished runs as failed when their recorded executor process has exited. Completed step results remain available for retry; execution does not resume automatically. Legacy runs without executor ownership data are left unchanged.
+
 ---
 
 ## Visual Preview with Storybook

@@ -11,6 +11,7 @@ import {
   retryAgentRpc,
   runWorkflowRpc,
   watchAgentWorkflowsSub,
+  watchWorkflowCardSub,
   watchWorkflowSummariesSub,
 } from "./shared/contracts";
 import {
@@ -25,6 +26,7 @@ import { applyWorkflowSessionOpen } from "./server/session-hook";
 import { readWorkflowSource } from "./server/source";
 import {
   createAgentWorkflowsSubscriptionHandler,
+  createWorkflowCardSubscriptionHandler,
   createWorkflowSummariesSubscriptionHandler,
 } from "./server/watchers";
 
@@ -115,6 +117,11 @@ export default function contribute(server: PluginServerContext) {
   server.handle(
     watchAgentWorkflowsSub,
     createAgentWorkflowsSubscriptionHandler(cache)
+  );
+
+  server.handle(
+    watchWorkflowCardSub,
+    createWorkflowCardSubscriptionHandler(cache)
   );
 
   const removeSessionHook = server.addHook(

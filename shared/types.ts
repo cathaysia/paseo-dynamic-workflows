@@ -33,7 +33,7 @@ export type WorkflowWorkerItem = z.infer<typeof WorkflowWorkerItemSchema>;
 export const WorkflowGateSchema = z.object({
   command: z.string(),
   exitCode: z.number(),
-  status: z.enum(["pending", "running", "passed", "failed"]),
+  status: z.enum(["pending", "running", "passed", "failed", "interrupted"]),
   output: z.string().optional(),
 });
 

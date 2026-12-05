@@ -34,7 +34,11 @@ function summarizeRun(status: WorkflowRunStatus): string {
   const phaseSummary = status.phases
     .map((p, idx) => {
       const workerCount = p.workers?.length ?? 0;
-      const gateText = p.gate ? ` | gate(${p.gate.command}): exit ${p.gate.exitCode}` : "";
+      const gate = p.gate;
+      const gateResult = gate?.status === "passed" || gate?.status === "failed"
+        ? `exit ${gate.exitCode}`
+        : gate?.status;
+      const gateText = gate ? ` | gate(${gate.command}): ${gateResult}` : "";
       return `  ${idx + 1}. ${p.title} [${p.status ?? "completed"}] (${workerCount} worker${workerCount === 1 ? "" : "s"}${gateText})`;
     })
     .join("\n");

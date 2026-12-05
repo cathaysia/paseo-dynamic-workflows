@@ -339,6 +339,7 @@ export class WorkflowRunner {
 
   constructor(cache?: WorkflowCache) {
     this.cache = cache || new WorkflowCache();
+    this.cache.recoverInterruptedRuns();
     this.timelineSync = new WorkflowTimelineSync(
       this.cache,
       (runId) => this.activeRuns.get(runId)?.status

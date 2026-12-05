@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -69,6 +70,71 @@ function createRunnerFixture(t: TestContext) {
   const runner = new WorkflowRunner(cache);
   return { workDir, cache, runner };
 }
+
+it("recovers persisted work owned by an exited process while preserving live and terminal runs", (t) => {
+  const { workDir, cache } = createRunnerFixture(t);
+  const dbPath = join(workDir, "cache.sqlite");
+  const run = {
+    runId: "interrupted",
+    parentAgentId: "agent-main",
+    status: "running" as const,
+    startedAt: 100,
+    phases: [{
+      title: "Build",
+      timestamp: 100,
+      status: "running" as const,
+      workers: [
+        { name: "finished", status: "completed" as const },
+        { name: "building", status: "running" as const },
+      ],
+      gate: { command: "verify", exitCode: 0, status: "running" as const },
+    }],
+    reports: [],
+    cachedStepsCount: 0,
+    liveStepsCount: 1,
+  };
+  const input = { cwd: workDir, script: 'phase("Build");' };
+  const cardId = "wf-card-interrupted-p1";
+  const cacheModule = new URL("../server/engine/cache.ts", import.meta.url).href;
+  execFileSync(process.execPath, ["--input-type=module", "-e", `
+    import { WorkflowCache } from ${JSON.stringify(cacheModule)};
+    const [dbPath, run, input, cardId] = process.argv.slice(1);
+    const cache = new WorkflowCache(dbPath);
+    cache.saveRun(JSON.parse(run), JSON.parse(input));
+    cache.setTimelineCardId("interrupted", cardId);
+    process.exit(0);
+  `, dbPath, JSON.stringify(run), JSON.stringify(input), cardId]);
+
+  const live = { ...run, runId: "live" };
+  const terminal = { ...run, runId: "terminal", status: "failed" as const, error: "original error" };
+  cache.saveRun(live);
+  cache.saveRun(terminal);
+  cache.saveRun({ ...run, runId: "legacy" });
+  const db = new DatabaseSync(dbPath);
+  try {
+    db.prepare("UPDATE workflow_runs SET owner_pid = NULL WHERE id = ?").run("legacy");
+  } finally {
+    db.close();
+  }
+  const restartedCache = new WorkflowCache(dbPath);
+  t.after(() => restartedCache.close());
+  const restartedRunner = new WorkflowRunner(restartedCache);
+
+  const recovered = restartedCache.getRun(run.runId);
+  assert.equal(restartedRunner.isRunning(run.runId), false);
+  assert.equal(recovered?.status, "failed");
+  assert.equal(recovered.error, "Workflow interrupted before completion");
+  assert.equal(typeof recovered.completedAt, "number");
+  assert.equal(recovered.phases[0].status, "failed");
+  assert.deepEqual(recovered.phases[0].workers?.map((worker) => worker.status), ["completed", "failed"]);
+  assert.equal(recovered.phases[0].gate?.status, "interrupted");
+  assert.equal(recovered.phases[0].gate?.exitCode, run.phases[0].gate.exitCode);
+  assert.deepEqual(restartedCache.getRunInput(run.runId), input);
+  assert.equal(restartedCache.getTimelineCardId(run.runId), cardId);
+  assert.equal(restartedCache.getRun(live.runId)?.status, "running");
+  assert.equal(restartedCache.getRun("legacy")?.status, "running");
+  assert.equal(restartedCache.getRun(terminal.runId)?.error, "original error");
+});
 
 function createMockPaseo(
   responder?: (options: Record<string, any>, callIndex: number) => string

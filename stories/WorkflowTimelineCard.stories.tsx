@@ -1,4 +1,7 @@
+import { PluginRpcProvider } from "@getpaseo/plugin/client/host";
 import type { Meta, StoryObj } from "@storybook/react";
+import { useCallback, useRef, type ComponentProps } from "react";
+import { expect, waitFor } from "storybook/test";
 import { paseoDarkTheme, paseoLightTheme } from "../.storybook/preview";
 import { WorkflowTimelineCard } from "../client/workflow-card";
 
@@ -135,6 +138,54 @@ export const Running: Story = {
       version: 1,
       data: runningData,
     },
+  },
+};
+
+function PersistedStatusFixture(props: ComponentProps<typeof WorkflowTimelineCard>) {
+  const emit = useRef<((event: unknown) => void) | undefined>(undefined);
+  const subscribe = useCallback<ComponentProps<typeof PluginRpcProvider>["subscribe"]>(
+    (method, input, observer) => {
+      if (method === "workflow.card-watch") {
+        expect(input).toEqual({ runId: runningData.runId, agentId: "agent-123" });
+        emit.current = observer.event;
+      }
+      const release = () => { emit.current = undefined; };
+      return Object.assign(release, {
+        ready: Promise.resolve(),
+        release: async () => release(),
+      });
+    },
+    []
+  );
+
+  return (
+    <PluginRpcProvider invoke={async () => null} subscribe={subscribe}>
+      <button onClick={() => emit.current?.({
+        ...props.item.data,
+        status: "failed",
+        error: "Daemon client closed",
+      })}>Deliver persisted failure</button>
+      <button onClick={() => emit.current?.(null)}>Deliver deletion</button>
+      <WorkflowTimelineCard {...props} />
+    </PluginRpcProvider>
+  );
+}
+
+export const PersistedStatusAfterDisconnect: Story = {
+  args: {
+    ...Running.args,
+    item: { data: { ...runningData, phases: [] } },
+  },
+  render: (props) => <PersistedStatusFixture {...props} />,
+  play: async ({ canvas, userEvent }) => {
+    await expect(canvas.getByText("Running", { exact: true })).toBeInTheDocument();
+    await userEvent.click(canvas.getByRole("button", { name: "Deliver persisted failure" }));
+    await expect(await canvas.findByText("Failed", { exact: true })).toBeInTheDocument();
+    await expect(canvas.getByText("Daemon client closed")).toBeInTheDocument();
+    await userEvent.click(canvas.getByRole("button", { name: "Deliver deletion" }));
+    await waitFor(() => {
+      expect(canvas.queryByText(runningData.title)).not.toBeInTheDocument();
+    });
   },
 };
 

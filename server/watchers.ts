@@ -1,5 +1,7 @@
 import type { PaseoAgent } from "@getpaseo/client";
 import type { PluginSubscriptionContext } from "@getpaseo/plugin/server";
+import type { WorkflowTimelineData } from "../shared/timeline.ts";
+import { toTimelineData } from "./engine/timeline-sync.ts";
 import { unrefTimer } from "./timers.ts";
 import {
   sortWorkflowRunsForDisplay,
@@ -244,5 +246,42 @@ export function createAgentWorkflowsSubscriptionHandler(cache: WorkflowCache) {
       if (context.signal.aborted) return resolve();
       context.signal.addEventListener("abort", () => resolve(), { once: true });
     });
+  };
+}
+
+export function createWorkflowCardSubscriptionHandler(cache: WorkflowCache) {
+  return async (
+    input: { runId: string; agentId: string },
+    { signal, push }: PluginSubscriptionContext<WorkflowTimelineData | null>
+  ): Promise<void> => {
+    if (signal.aborted) return;
+
+    let dirty = true;
+    let wake: (() => void) | undefined;
+    const onAbort = () => wake?.();
+    const unsubscribe = cache.subscribe((change) => {
+      if (change.runId === input.runId) {
+        dirty = true;
+        wake?.();
+      }
+    });
+    signal.addEventListener("abort", onAbort, { once: true });
+
+    try {
+      while (!signal.aborted) {
+        if (!dirty) {
+          await new Promise<void>((resolve) => { wake = resolve; });
+          wake = undefined;
+          continue;
+        }
+
+        dirty = false;
+        const run = cache.getRun(input.runId);
+        await push(run?.parentAgentId === input.agentId ? toTimelineData(run) : null);
+      }
+    } finally {
+      unsubscribe();
+      signal.removeEventListener("abort", onAbort);
+    }
   };
 }
