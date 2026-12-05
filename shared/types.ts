@@ -10,6 +10,7 @@ export const WorkflowRunInputSchema = z.object({
   defaultProvider: z.string().optional(),
   maxConcurrency: z.number().int().positive().optional(),
   subagentModel: z.string().optional(),
+  agentModels: z.record(z.string(), z.string()).optional(),
 });
 
 export type WorkflowRunInput = z.infer<typeof WorkflowRunInputSchema>;

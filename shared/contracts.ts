@@ -44,6 +44,8 @@ export const retryAgentRpc = defineRpc({
   input: z.object({
     runId: z.string(),
     agentName: z.string(),
+    subagentModel: z.string().optional(),
+    agentModels: z.record(z.string(), z.string()).optional(),
   }),
   output: WorkflowRunStatusSchema,
 });

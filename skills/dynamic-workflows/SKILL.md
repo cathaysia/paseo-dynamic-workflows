@@ -25,15 +25,15 @@ Invoke `run_dynamic_workflow` automatically when ANY of these conditions hold:
 
 - `run_dynamic_workflow({ title?, script?, path?, maxConcurrency?, subagentModel?, waitMs?, notifyOnFinish? })`: Run an inline TypeScript workflow script or a `.ts` file in the workspace. Waits up to `waitMs` (default 30s, max 120s, `0` for immediate background) and then detaches cleanly without cancelling; when `notifyOnFinish` is true (default), Paseo sends a follow-up completion message once the background run finishes. End your turn or work on independent tasks instead of polling.
 - `get_dynamic_workflow_status({ runId?, limit? })`: Inspect one run or list recent runs.
-- `retry_dynamic_workflow_agent({ runId, agentName?, waitMs?, notifyOnFinish? })`: Invalidate one subagent's cache entry and replay all other completed asks at 0 tokens (also detaches cleanly to the background after `waitMs`).
+- `retry_dynamic_workflow_agent({ runId, agentName?, subagentModel?, agentModels?, waitMs?, notifyOnFinish? })`: Retry an existing workflow run in place, replaying all other completed asks at 0 tokens. Accepts `subagentModel` and/or `agentModels` to override invalid or unavailable models without creating a new workflow (also detaches cleanly to the background after `waitMs`).
 - `cancel_dynamic_workflow({ runId })`: Cancel a running workflow.
 
 ## Required Provider/Model Selection
 
-- Before launching a workflow that calls `agent().ask()`, MUST explicitly set the tool's `subagentModel` to a confirmed full `provider/model` value. Do not rely on omitted model parameters to inherit the parent model.
-- Resolve the selection outside the workflow script before calling the tool. Use the current agent's confirmed provider and model unless the user requests another model. If unknown, use `get_agent_status` for the current agent or `list_providers` / `list_models` to discover an available model before launching. NEVER guess a model ID.
-- Every per-agent `provider` override MUST also contain the full `provider/model` value. Bare provider names (`codex`, `claude`), bare model IDs, and separate `{ provider, model }` fields are invalid for model selection in this DSL. Omit per-agent overrides to use the explicit `subagentModel` default.
-- If creation fails with `Expected config.provider in "provider/model" format`, correct the selection and call `run_dynamic_workflow` again. Blindly retrying the failed run reuses its original invalid input.
+- Prefer explicitly setting `run_dynamic_workflow.subagentModel` to a confirmed full `provider/model` value (e.g. `codex/gpt-6.1-sol`). Before creating subagents, the runner checks Paseo's live provider catalog to verify the provider is available and the model exists; if omitted or bare, it resolves from the parent agent's confirmed model or the provider's default model.
+- Use `get_agent_status` or `list_providers` / `list_models` when selecting a non-default model. NEVER guess a model ID.
+- Per-agent `provider` overrides should also use `provider/model` format (omit per-agent overrides to inherit `subagentModel`).
+- If a run fails due to an invalid or unavailable model, **do NOT recreate the workflow** — call `retry_dynamic_workflow_agent({ runId, subagentModel: "<provider/model>" })` (or pass `agentName` + `subagentModel`, or `agentModels: { [name]: "<provider/model>" }`) using one of the available models reported in the error. Already completed steps replay from SQLite cache at 0 tokens.
 
 Example tool input, when the current agent is confirmed to use `codex/gpt-6.1-sol`:
 

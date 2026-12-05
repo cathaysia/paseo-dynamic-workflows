@@ -28,6 +28,12 @@ import {
 import { WorkflowCache } from "./cache.ts";
 import { assertWorldRunAllowed } from "./guardrails.ts";
 import { ConcurrencyLimiter } from "./limiter.ts";
+import {
+  ModelValidationError,
+  WorkflowModelResolver,
+  combineProviderAndModel,
+  isLikelyModelError,
+} from "./model-resolver.ts";
 import type {
   AgentConfig,
   AgentInstance,
@@ -333,6 +339,11 @@ export interface WorkflowStartHandle {
   promise: Promise<WorkflowRunStatus>;
 }
 
+export interface RetryWorkflowOptions {
+  subagentModel?: string;
+  agentModels?: Record<string, string>;
+}
+
 export class WorkflowRunner {
   private cache: WorkflowCache;
   private activeRuns = new Map<
@@ -379,29 +390,66 @@ export class WorkflowRunner {
   public startRetryAgent(
     runId: string,
     agentName: string,
-    paseo: PaseoApi
+    paseo: PaseoApi,
+    options?: RetryWorkflowOptions
   ): WorkflowStartHandle {
     if (this.activeRuns.has(runId)) {
       throw new Error(`Cannot retry: workflow run '${runId}' is already running.`);
     }
-    const input = this.cache.getRunInput(runId);
-    if (!input) {
+    const existingInput = this.cache.getRunInput(runId);
+    if (!existingInput) {
       throw new Error(
         `Cannot retry: original input for run '${runId}' not found.`
       );
     }
-    if (agentName.trim()) {
-      this.cache.invalidateStep(agentName.trim());
+
+    const nextInput: WorkflowRunInput = { ...existingInput };
+    const nextAgentModels: Record<string, string> = {
+      ...(existingInput.agentModels ?? {}),
+    };
+    const agentsToInvalidate = new Set<string>();
+
+    const trimmedAgent = agentName.trim();
+    if (trimmedAgent) {
+      agentsToInvalidate.add(trimmedAgent);
     }
-    return this.start(input, paseo, runId);
+
+    const overrideModel = options?.subagentModel?.trim();
+    if (overrideModel) {
+      if (trimmedAgent) {
+        nextAgentModels[trimmedAgent] = overrideModel;
+      } else {
+        nextInput.subagentModel = overrideModel;
+      }
+    }
+
+    if (options?.agentModels) {
+      for (const [name, model] of Object.entries(options.agentModels)) {
+        const cleanName = name.trim();
+        const cleanModel = model.trim();
+        if (!cleanName || !cleanModel) continue;
+        nextAgentModels[cleanName] = cleanModel;
+        agentsToInvalidate.add(cleanName);
+      }
+    }
+
+    if (Object.keys(nextAgentModels).length > 0) {
+      nextInput.agentModels = nextAgentModels;
+    }
+
+    return this.startInternal(nextInput, paseo, runId, undefined, {
+      previousInput: existingInput,
+      agentsToInvalidate: [...agentsToInvalidate],
+    });
   }
 
   public async retryAgent(
     runId: string,
     agentName: string,
-    paseo: PaseoApi
+    paseo: PaseoApi,
+    options?: RetryWorkflowOptions
   ): Promise<WorkflowRunStatus> {
-    return await this.startRetryAgent(runId, agentName, paseo).promise;
+    return await this.startRetryAgent(runId, agentName, paseo, options).promise;
   }
 
   public async run(
@@ -419,6 +467,19 @@ export class WorkflowRunner {
     existingRunId?: string,
     onStart?: (runId: string) => void
   ): WorkflowStartHandle {
+    return this.startInternal(input, paseo, existingRunId, onStart);
+  }
+
+  private startInternal(
+    input: WorkflowRunInput,
+    paseo: PaseoApi,
+    existingRunId?: string,
+    onStart?: (runId: string) => void,
+    retryCommit?: {
+      previousInput: WorkflowRunInput;
+      agentsToInvalidate: readonly string[];
+    }
+  ): WorkflowStartHandle {
     const runId =
       existingRunId ||
       `dwf-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
@@ -426,6 +487,12 @@ export class WorkflowRunner {
 
     const limiter = new ConcurrencyLimiter(input.maxConcurrency || 4);
     const agentHandles = new Map<string, PaseoAgentHandle>();
+    const resolvedModelByAgent = new Map<string, string>();
+    // Defer overwriting persisted input_json and invalidating cached steps until
+    // pre-flight model validation succeeds, so a typo on retry never corrupts state.
+    let persistedInput: WorkflowRunInput = retryCommit
+      ? retryCommit.previousInput
+      : input;
 
     const phaseStorage = new AsyncLocalStorage<WorkflowPhase>();
     const scopedInFlight = new Map<WorkflowPhase, number>();
@@ -482,7 +549,7 @@ export class WorkflowRunner {
           status.error = "Workflow cancelled by user";
         }
       }
-      this.cache.saveRun(status, input);
+      this.cache.saveRun(status, persistedInput);
       void syncTimeline();
     };
 
@@ -605,10 +672,15 @@ export class WorkflowRunner {
       }
     };
 
-    const resolvedDefaultProvider =
+    const modelResolver = new WorkflowModelResolver(paseo, input.cwd, runId);
+    let resolvedDefaultProvider =
       input.subagentModel?.trim() ||
       input.defaultProvider?.trim() ||
       "codex/gpt-5.4";
+    let resolvedAgentModels: Record<string, string> = {
+      ...(input.agentModels ?? {}),
+    };
+    let inheritedDefaultError: ModelValidationError | null = null;
 
     const createAgentInPhase = (
       boundPhase?: WorkflowPhase
@@ -623,8 +695,10 @@ export class WorkflowRunner {
           ? { system: configOrSystem }
           : configOrSystem || {};
 
-      const provider =
-        config.provider || config.model || resolvedDefaultProvider;
+      const configuredSpec = combineProviderAndModel(
+        config.provider,
+        config.model
+      );
       const branchName =
         config.isolation === "worktree"
           ? `wf-${sanitizeBranchSegment(runId)}-${sanitizeBranchSegment(agentName)}`
@@ -644,6 +718,13 @@ export class WorkflowRunner {
           const currentPhase = boundPhase ?? ensureActivePhase();
           const dependsOn = mergeDependsOn(config.dependsOn, options?.dependsOn);
           const workerId = agentName;
+
+          const overrideFromRetry = resolvedAgentModels[agentName];
+          let provider =
+            resolvedModelByAgent.get(agentName) ||
+            overrideFromRetry ||
+            configuredSpec ||
+            resolvedDefaultProvider;
 
           const cached = workflowCache.getCachedStep(agentName, prompt);
           if (cached !== null) {
@@ -723,36 +804,79 @@ export class WorkflowRunner {
                 let handle = agentHandles.get(agentName);
 
                 if (!handle) {
+                  if (overrideFromRetry) {
+                    provider = overrideFromRetry;
+                  } else if (configuredSpec) {
+                    provider = await modelResolver.resolveModelSpec(
+                      configuredSpec,
+                      {
+                        agentName,
+                        parentAgentId: input.parentAgentId,
+                        strict: true,
+                      }
+                    );
+                  } else if (inheritedDefaultError) {
+                    throw inheritedDefaultError;
+                  } else {
+                    provider = resolvedDefaultProvider;
+                  }
+
                   const systemPrompt = [
                     config.system,
                     SUBAGENT_NO_RECURSION_PROMPT,
                   ]
                     .filter(Boolean)
                     .join("\n\n");
-                  const created = await paseo.agents.create({
-                    config: {
-                      provider,
-                      systemPrompt,
-                    },
-                    cwd: input.cwd,
-                    parent: input.parentAgentId,
-                    title: `[WF] ${agentName}`,
-                    prompt,
-                    labels: {
-                      [WORKFLOW_ROLE_LABEL]: WORKFLOW_SUBAGENT_ROLE,
-                      "paseo-dynamic-workflows/run-id": runId,
-                    },
-                    metadata: {
-                      "paseo-dynamic-workflows": {
-                        isSubagent: true,
-                        runId,
-                        agentName,
+                  let created: PaseoAgentHandle;
+                  try {
+                    created = await paseo.agents.create({
+                      config: {
+                        provider,
+                        systemPrompt,
                       },
-                    },
-                    worktree: branchName
-                      ? { mode: "branch-off", newBranch: branchName }
-                      : undefined,
-                  });
+                      cwd: input.cwd,
+                      parent: input.parentAgentId,
+                      title: `[WF] ${agentName}`,
+                      prompt,
+                      labels: {
+                        [WORKFLOW_ROLE_LABEL]: WORKFLOW_SUBAGENT_ROLE,
+                        "paseo-dynamic-workflows/run-id": runId,
+                      },
+                      metadata: {
+                        "paseo-dynamic-workflows": {
+                          isSubagent: true,
+                          runId,
+                          agentName,
+                        },
+                      },
+                      worktree: branchName
+                        ? { mode: "branch-off", newBranch: branchName }
+                        : undefined,
+                    });
+                  } catch (createErr: unknown) {
+                    if (isLikelyModelError(createErr)) {
+                      retryable = false;
+                      const rawMsg =
+                        createErr instanceof Error
+                          ? createErr.message
+                          : String(createErr);
+                      const retryTargetAgent =
+                        overrideFromRetry || configuredSpec
+                          ? agentName
+                          : undefined;
+                      throw await modelResolver.formatModelErrorWithSuggestions(
+                        `Failed to create subagent '${agentName}' with model '${provider}': ${rawMsg}.`,
+                        {
+                          requestedModel: provider,
+                          agentName: retryTargetAgent,
+                          preferredProvider: provider.includes("/")
+                            ? provider.slice(0, provider.indexOf("/"))
+                            : provider,
+                        }
+                      );
+                    }
+                    throw createErr;
+                  }
                   if (activeRunState.cancelled) {
                     await cleanupAgentHandle(created);
                     retryable = false;
@@ -760,7 +884,9 @@ export class WorkflowRunner {
                   }
                   handle = created;
                   agentHandles.set(agentName, handle);
+                  resolvedModelByAgent.set(agentName, provider);
                 } else {
+                  provider = resolvedModelByAgent.get(agentName) ?? provider;
                   await handle.send(prompt);
                 }
 
@@ -777,13 +903,35 @@ export class WorkflowRunner {
                 }
 
                 if (turnResult.status === "error") {
+                  const errText = turnResult.error || "Unknown error";
+                  if (isLikelyModelError(errText)) {
+                    agentHandles.delete(agentName);
+                    resolvedModelByAgent.delete(agentName);
+                    await cleanupAgentHandle(handle);
+                    retryable = false;
+                    const retryTargetAgent =
+                      overrideFromRetry || configuredSpec
+                        ? agentName
+                        : undefined;
+                    throw await modelResolver.formatModelErrorWithSuggestions(
+                      `Subagent '${agentName}' failed with model '${provider}': ${errText}.`,
+                      {
+                        requestedModel: provider,
+                        agentName: retryTargetAgent,
+                        preferredProvider: provider.includes("/")
+                          ? provider.slice(0, provider.indexOf("/"))
+                          : provider,
+                      }
+                    );
+                  }
                   throw new Error(
-                    `Subagent '${agentName}' failed: ${turnResult.error || "Unknown error"}`
+                    `Subagent '${agentName}' failed: ${errText}`
                   );
                 }
 
                 if (turnResult.status === "timeout") {
                   agentHandles.delete(agentName);
+                  resolvedModelByAgent.delete(agentName);
                   await cleanupAgentHandle(handle);
                   throw new Error(
                     `Subagent '${agentName}' timed out after ${formatDuration(timeoutMs)}`
@@ -792,6 +940,7 @@ export class WorkflowRunner {
 
                 if (turnResult.status === "permission") {
                   agentHandles.delete(agentName);
+                  resolvedModelByAgent.delete(agentName);
                   await cleanupAgentHandle(handle);
                   retryable = false;
                   const pendingCount =
@@ -807,6 +956,7 @@ export class WorkflowRunner {
 
                 if (turnResult.status !== "idle") {
                   agentHandles.delete(agentName);
+                  resolvedModelByAgent.delete(agentName);
                   await cleanupAgentHandle(handle);
                   throw new Error(
                     `Subagent '${agentName}' ended with unexpected status '${String(turnResult.status)}'`
@@ -838,6 +988,9 @@ export class WorkflowRunner {
                 return parsed;
               } catch (err: unknown) {
                 lastErr = err;
+                if (err instanceof ModelValidationError) {
+                  retryable = false;
+                }
                 if (
                   !retryable ||
                   activeRunState.cancelled ||
@@ -1223,6 +1376,22 @@ export class WorkflowRunner {
 
     const promise = (async (): Promise<WorkflowRunStatus> => {
       try {
+        const preflight = await modelResolver.preflightRunModels(input);
+        if (activeRunState.cancelled) {
+          throw new Error("Workflow cancelled by user");
+        }
+        resolvedDefaultProvider = preflight.defaultModel;
+        resolvedAgentModels = preflight.agentModels;
+        inheritedDefaultError = preflight.inheritedDefaultError;
+
+        if (retryCommit) {
+          for (const target of retryCommit.agentsToInvalidate) {
+            this.cache.invalidateStep(target);
+          }
+          persistedInput = input;
+          persistAndSync();
+        }
+
         const result = await compiledScript.runInContext(context, {
           timeout: 3_600_000,
         });

@@ -86,7 +86,10 @@ export default function contribute(server: PluginServerContext) {
   });
 
   server.handle(retryAgentRpc, async (input, { paseo }) => {
-    const started = runner.startRetryAgent(input.runId, input.agentName, paseo);
+    const started = runner.startRetryAgent(input.runId, input.agentName, paseo, {
+      subagentModel: input.subagentModel,
+      agentModels: input.agentModels,
+    });
     void started.promise.catch(() => {});
     return started.status;
   });

@@ -319,7 +319,7 @@ export function createWorkflowAgentTools(
           .min(1)
           .optional()
           .describe(
-            "Explicit default provider/model for subagents. Set this whenever the workflow calls agent().ask(), using a confirmed full value such as codex/gpt-6.1-sol. Do not rely on automatic inheritance or pass a bare provider name or bare model ID. Per-agent provider overrides must also use provider/model format."
+            "Default provider/model for subagents (e.g. codex/gpt-6.1-sol). Validated against Paseo's live provider catalog before running; if omitted or bare, resolves from the parent agent's model or the provider's default model. If invalid, retry the same runId via retry_dynamic_workflow_agent with a corrected subagentModel."
           ),
         waitMs: z
           .number()
@@ -454,7 +454,7 @@ export function createWorkflowAgentTools(
     name: "retry_dynamic_workflow_agent",
     title: "Retry Dynamic Workflow Agent",
     description:
-      "Invalidate the SQLite step cache for a single workflow subagent (or re-run from the failed stage when agentName is omitted) and replay all other completed steps at 0 tokens. Detaches to the background after waitMs (default 30s) and notifies this agent upon completion.",
+      "Retry an existing workflow run in place (preserving its script and replaying cached completed steps at 0 tokens). Supports overriding subagentModel (for the run default, or for agentName when agentName is set) and/or agentModels (per-agent provider/model overrides) so model failures can be fixed without creating a new workflow. Detaches to the background after waitMs (default 30s) and notifies this agent upon completion.",
     input: z
       .object({
         runId: z.string().trim().min(1).describe("Workflow run ID to retry."),
@@ -463,6 +463,20 @@ export function createWorkflowAgentTools(
           .trim()
           .optional()
           .describe("Specific subagent name whose cache should be invalidated before re-running."),
+        subagentModel: z
+          .string()
+          .trim()
+          .min(1)
+          .optional()
+          .describe(
+            "New provider/model to use on retry (validated against Paseo's live catalog). When agentName is omitted, updates the run's default subagentModel; when agentName is set, overrides that agent's model (even if hardcoded in the script)."
+          ),
+        agentModels: z
+          .record(z.string().trim().min(1), z.string().trim().min(1))
+          .optional()
+          .describe(
+            "Per-agent provider/model overrides (e.g. { reviewer: 'codex/gpt-6.2-sol' }). Invalidates cached steps for those agents and overrides any hardcoded model in the script."
+          ),
         waitMs: z
           .number()
           .int()
@@ -480,13 +494,19 @@ export function createWorkflowAgentTools(
           ),
       })
       .strict(),
-    async execute({ runId, agentName, waitMs, notifyOnFinish }, { agent, paseo, signal }) {
+    async execute(
+      { runId, agentName, subagentModel, agentModels, waitMs, notifyOnFinish },
+      { agent, paseo, signal }
+    ) {
       if (signal.aborted) {
         return { isError: true, text: "Retry cancelled before start." };
       }
       let started: WorkflowStartHandle;
       try {
-        started = runner.startRetryAgent(runId, agentName ?? "", paseo);
+        started = runner.startRetryAgent(runId, agentName ?? "", paseo, {
+          subagentModel,
+          agentModels,
+        });
       } catch (err: unknown) {
         return {
           isError: true,
