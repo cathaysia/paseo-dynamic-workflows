@@ -89,6 +89,13 @@ function killProcessGroup(child: ChildProcess, signal: NodeJS.Signals): void {
   }
 }
 
+/**
+ * Default `agent.ask` timeout: effectively disabled. The host client falls back
+ * to a 10-minute wait when none is given, so pass the largest delay that
+ * `setTimeout` accepts (~24.8 days). Explicit `timeoutMs` values still apply.
+ */
+const NO_AGENT_TIMEOUT_MS = 2_147_483_647;
+
 async function execCommandWithOptions(
   command: string,
   args: string[],
@@ -929,7 +936,7 @@ export class WorkflowRunner {
             Number.isFinite(options.timeoutMs) &&
             options.timeoutMs > 0
               ? options.timeoutMs
-              : 600_000;
+              : NO_AGENT_TIMEOUT_MS;
           const retries =
             typeof options?.retries === "number" &&
             Number.isInteger(options.retries) &&
