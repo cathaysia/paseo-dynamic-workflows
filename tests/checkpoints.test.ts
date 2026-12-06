@@ -245,6 +245,220 @@ function createSubagentMockPaseo(options: {
 }
 
 describe("Initiator checkpoints (parent.ask) and hot workflow modification", () => {
+  function createPermissionPaseo(options: {
+    permissionRounds: number;
+    respondError?: Error;
+  }) {
+    const updateHandlers = new Set<(update: unknown) => void>();
+    const responses: Array<{ requestId: string; response: unknown }> = [];
+    let waitCalls = 0;
+    let createCalls = 0;
+    let archived = 0;
+    const paseo = {
+      agents: {
+        ref() {
+          return {
+            timeline: {
+              async append() {
+                return { seq: 1, epoch: "e1" };
+              },
+            },
+          };
+        },
+        async create() {
+          createCalls += 1;
+          return {
+            id: "sub-worker",
+            subscribe(handler: (update: unknown) => void) {
+              updateHandlers.add(handler);
+              return () => {
+                updateHandlers.delete(handler);
+              };
+            },
+            async send() {},
+            async waitForFinish() {
+              waitCalls += 1;
+              if (waitCalls <= options.permissionRounds) {
+                return {
+                  status: "permission",
+                  final: {
+                    pendingPermissions: [
+                      {
+                        id: `perm-${waitCalls}`,
+                        name: "Bash",
+                        title: "Run rm -rf build",
+                        input: { command: "rm -rf build" },
+                      },
+                    ],
+                  },
+                  error: null,
+                  lastMessage: null,
+                };
+              }
+              return { status: "idle", lastMessage: JSON.stringify({ done: true }) };
+            },
+            async respondToPermission(req: { requestId: string; response: unknown }) {
+              if (options.respondError) throw options.respondError;
+              responses.push(req);
+            },
+            async archive() {
+              archived += 1;
+              return { archivedAt: "2026-01-01T00:00:00.000Z" };
+            },
+          };
+        },
+      },
+    } as any;
+    return {
+      paseo,
+      responses,
+      emitAgentUpdate: (pendingIds: string[]) => {
+        for (const handler of [...updateHandlers]) {
+          handler({
+            kind: "upsert",
+            agent: {
+              id: "sub-worker",
+              pendingPermissions: pendingIds.map((id) => ({ id })),
+            },
+          });
+        }
+      },
+      watcherCount: () => updateHandlers.size,
+      stats: () => ({ waitCalls, createCalls, archived }),
+    };
+  }
+
+  it("pauses a blocked subagent at a checkpoint and resumes it with the initiator's decision", async (t) => {
+    const { workDir, runner } = createFixture(t);
+    const mock = createPermissionPaseo({ permissionRounds: 2 });
+
+    const handle = runner.start(
+      {
+        cwd: workDir,
+        parentAgentId: "parent-1",
+        script: `return await agent("worker").ask("clean the build dir");`,
+      },
+      mock.paseo
+    );
+
+    const cp1 = await waitForCheckpoint(handle, "cp-1");
+    assert.match(cp1.checkpoint.prompt, /Subagent 'worker' is blocked/);
+    assert.match(cp1.checkpoint.prompt, /rm -rf build/);
+    await runner.respondCheckpoint({
+      runId: handle.runId,
+      checkpointId: "cp-1",
+      action: "resume",
+      response: { behavior: "allow" },
+    });
+
+    await waitForCheckpoint(handle, "cp-2");
+    await runner.respondCheckpoint({
+      runId: handle.runId,
+      checkpointId: "cp-2",
+      action: "resume",
+      response: "definitely not",
+    });
+
+    const run = await withTimeout(handle.promise, 2_000, "run completion");
+    assert.equal(run.status, "completed");
+    assert.deepEqual(run.result, { done: true });
+    assert.deepEqual(mock.responses, [
+      { requestId: "perm-1", response: { behavior: "allow" } },
+      {
+        requestId: "perm-2",
+        response: { behavior: "deny", message: "definitely not" },
+      },
+    ]);
+    // Same session throughout: one agent, resumed rather than recreated.
+    assert.equal(mock.stats().createCalls, 1);
+    assert.equal(mock.stats().waitCalls, 3);
+  });
+
+  it("closes the checkpoint and resumes when the permission is resolved outside the workflow", async (t) => {
+    const { workDir, runner } = createFixture(t);
+    const mock = createPermissionPaseo({ permissionRounds: 1 });
+
+    const handle = runner.start(
+      {
+        cwd: workDir,
+        parentAgentId: "parent-1",
+        script: `return await agent("worker").ask("clean the build dir");`,
+      },
+      mock.paseo
+    );
+
+    await waitForCheckpoint(handle, "cp-1");
+    // An unrelated update that still lists the request must not close it.
+    mock.emitAgentUpdate(["perm-1"]);
+    assert.equal(runner.isCheckpointPending(handle.runId, "cp-1"), true);
+
+    // Someone approved it in the Paseo UI: the request leaves pendingPermissions.
+    mock.emitAgentUpdate([]);
+
+    const run = await withTimeout(handle.promise, 2_000, "run completion");
+    assert.equal(run.status, "completed");
+    assert.deepEqual(run.result, { done: true });
+    assert.equal(runner.isCheckpointPending(handle.runId), false);
+    assert.equal(mock.responses.length, 0);
+    assert.equal(mock.stats().createCalls, 1);
+    assert.equal(mock.watcherCount(), 0);
+  });
+
+  it("tolerates a respondToPermission that fails because the request was already answered", async (t) => {
+    const { workDir, runner } = createFixture(t);
+    const mock = createPermissionPaseo({
+      permissionRounds: 1,
+      respondError: new Error("Permission request perm-1 was already resolved"),
+    });
+
+    const handle = runner.start(
+      {
+        cwd: workDir,
+        parentAgentId: "parent-1",
+        script: `return await agent("worker").ask("clean the build dir");`,
+      },
+      mock.paseo
+    );
+
+    await waitForCheckpoint(handle, "cp-1");
+    await runner.respondCheckpoint({
+      runId: handle.runId,
+      checkpointId: "cp-1",
+      action: "resume",
+      response: { behavior: "allow" },
+    });
+
+    const run = await withTimeout(handle.promise, 2_000, "run completion");
+    assert.equal(run.status, "completed");
+    assert.deepEqual(run.result, { done: true });
+  });
+
+  it("cancels the run without answering the subagent when the permission checkpoint is aborted", async (t) => {
+    const { workDir, runner } = createFixture(t);
+    const mock = createPermissionPaseo({ permissionRounds: 1 });
+
+    const handle = runner.start(
+      {
+        cwd: workDir,
+        parentAgentId: "parent-1",
+        script: `return await agent("worker").ask("clean the build dir");`,
+      },
+      mock.paseo
+    );
+
+    await waitForCheckpoint(handle, "cp-1");
+    await runner.respondCheckpoint({
+      runId: handle.runId,
+      checkpointId: "cp-1",
+      action: "abort",
+      reason: "no thanks",
+    });
+
+    const run = await withTimeout(handle.promise, 2_000, "run settle");
+    assert.equal(run.status, "cancelled");
+    assert.equal(mock.responses.length, 0);
+  });
+
   it("validates respond_dynamic_workflow input schema constraints", (t) => {
     const { getTool } = createFixture(t);
     const respondSchema = getTool("respond_dynamic_workflow").input;

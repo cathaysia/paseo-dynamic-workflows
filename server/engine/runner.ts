@@ -34,6 +34,16 @@ import {
   type WorkflowCheckpointEvent,
 } from "./checkpoint.ts";
 import { assertWorldRunAllowed } from "./guardrails.ts";
+import {
+  EXTERNALLY_RESOLVED_ANSWER,
+  PermissionResolutionError,
+  buildPermissionPrompt,
+  isAlreadyResolvedError,
+  isExternallyResolvedAnswer,
+  parsePermissionDecision,
+  readPendingPermissions,
+  watchExternalPermissionResolution,
+} from "./permission.ts";
 import { ConcurrencyLimiter } from "./limiter.ts";
 import {
   ModelValidationError,
@@ -95,6 +105,8 @@ function killProcessGroup(child: ChildProcess, signal: NodeJS.Signals): void {
  * `setTimeout` accepts (~24.8 days). Explicit `timeoutMs` values still apply.
  */
 const NO_AGENT_TIMEOUT_MS = 2_147_483_647;
+/** How long a subagent permission checkpoint waits for the initiator before failing the step. */
+const PERMISSION_CHECKPOINT_TIMEOUT_MS = 30 * 60 * 1000;
 
 async function execCommandWithOptions(
   command: string,
@@ -861,6 +873,7 @@ export class WorkflowRunner {
 
     const createAgentInPhase = (
       token: number,
+      execSignal: AbortSignal,
       boundPhase?: WorkflowPhase
     ) => (
       name?: string,
@@ -1089,7 +1102,119 @@ export class WorkflowRunner {
                     throw new WorkflowSupersededError();
                   }
 
-                  const turnResult = await handle.waitForFinish(timeoutMs);
+                  let turnResult = await handle.waitForFinish(timeoutMs);
+
+                  // With an initiator to ask, a permission request pauses at a
+                  // checkpoint instead of failing: the subagent keeps its
+                  // session and resumes with the initiator's decision.
+                  while (
+                    turnResult.status === "permission" &&
+                    input.parentAgentId
+                  ) {
+                    const pending = readPendingPermissions(
+                      turnResult.final?.pendingPermissions
+                    );
+                    if (pending.length === 0) break;
+                    // A decision may also be made outside the workflow (e.g. in
+                    // the Paseo UI). Close our checkpoint when that happens
+                    // instead of waiting for an answer nobody needs any more.
+                    const externallyResolved = new Set<string>();
+                    const closeCheckpointFor = (requestId: string) => {
+                      const ev = checkpoints.getCurrentEvent();
+                      const state = ev?.checkpoint.state as
+                        | { agent?: string; request?: { id?: string } }
+                        | undefined;
+                      if (
+                        !ev ||
+                        state?.agent !== agentName ||
+                        state.request?.id !== requestId
+                      ) {
+                        return;
+                      }
+                      try {
+                        checkpoints.respond(
+                          {
+                            runId,
+                            checkpointId: ev.checkpoint.id,
+                            action: "resume",
+                            response: EXTERNALLY_RESOLVED_ANSWER,
+                          },
+                          compileWorkflowScript
+                        );
+                      } catch {
+                        // Already answered by the initiator; nothing to close.
+                      }
+                    };
+                    const unwatchAgent = watchExternalPermissionResolution({
+                      agent: handle,
+                      requestIds: pending.map((request) => request.id),
+                      onResolved: (requestId) => {
+                        externallyResolved.add(requestId);
+                        closeCheckpointFor(requestId);
+                      },
+                    });
+                    // The checkpoint may only enter its slot after the
+                    // external resolution was already observed.
+                    const unwatchCheckpoints = checkpoints.subscribe((ev) => {
+                      const requestId = (
+                        ev.checkpoint.state as
+                          | { request?: { id?: string } }
+                          | undefined
+                      )?.request?.id;
+                      if (requestId && externallyResolved.has(requestId)) {
+                        closeCheckpointFor(requestId);
+                      }
+                    });
+                    try {
+                      for (const request of pending) {
+                        if (externallyResolved.has(request.id)) continue;
+                        const answer = await createParentInPhase(
+                          token,
+                          execSignal,
+                          currentPhase
+                        ).ask<unknown>(
+                          buildPermissionPrompt(agentName, request),
+                          {
+                            title: `Permission: ${agentName}`,
+                            state: { agent: agentName, request },
+                            timeoutMs: PERMISSION_CHECKPOINT_TIMEOUT_MS,
+                          }
+                        );
+                        if (
+                          isExternallyResolvedAnswer(answer) ||
+                          externallyResolved.has(request.id)
+                        ) {
+                          continue;
+                        }
+                        try {
+                          await handle.respondToPermission({
+                            requestId: request.id,
+                            response: parsePermissionDecision(answer),
+                          });
+                        } catch (respondErr: unknown) {
+                          if (!isAlreadyResolvedError(respondErr)) {
+                            throw respondErr;
+                          }
+                        }
+                      }
+                    } catch (permErr: unknown) {
+                      if (
+                        permErr instanceof WorkflowSupersededError ||
+                        activeRunState.cancelled
+                      ) {
+                        throw permErr;
+                      }
+                      agentHandles.delete(agentName);
+                      resolvedModelByAgent.delete(agentName);
+                      await cleanupAgentHandle(handle);
+                      retryable = false;
+                      throw new PermissionResolutionError(agentName, permErr);
+                    } finally {
+                      unwatchAgent();
+                      unwatchCheckpoints();
+                    }
+                    turnResult = await handle.waitForFinish(timeoutMs);
+                  }
 
                   if (activeRunState.cancelled) {
                     retryable = false;
@@ -1541,7 +1666,7 @@ export class WorkflowRunner {
           persistAndSync();
 
           const stageCtx: PhaseScopeContext = {
-            agent: createAgentInPhase(token, targetPhase),
+            agent: createAgentInPhase(token, execSignal, targetPhase),
             world: createWorldInPhase(token, execSignal, targetPhase),
             zx: createZxInPhase(token, execSignal, targetPhase),
             parent: createParentInPhase(token, execSignal, targetPhase),
@@ -1713,7 +1838,7 @@ export class WorkflowRunner {
       );
 
       const sandbox = {
-        agent: createAgentInPhase(token),
+        agent: createAgentInPhase(token, execSignal),
         world: createWorldInPhase(token, execSignal),
         zx: createZxInPhase(token, execSignal),
         parent: createParentInPhase(token, execSignal),
