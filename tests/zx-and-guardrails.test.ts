@@ -22,6 +22,7 @@ import {
   assertZxCommandAllowed,
 } from "../server/engine/guardrails.ts";
 import { WorkflowRunner } from "../server/engine/runner.ts";
+import { withDefaultSubagentModel } from "./helpers/default-model.ts";
 import { parseDurationMs } from "../server/engine/zx-scope.ts";
 import { buildWorkflowSystemPrompt } from "../server/prompt.ts";
 
@@ -50,7 +51,7 @@ function createFixture(t: TestContext) {
   };
 
   cache = new WorkflowCache(join(workDir, "cache.sqlite"));
-  const runner = new WorkflowRunner(cache);
+  const runner = withDefaultSubagentModel(new WorkflowRunner(cache));
   const paseo = {
     agents: {
       ref() {

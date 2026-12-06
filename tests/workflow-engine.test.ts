@@ -13,6 +13,7 @@ import {
   toTimelineData,
   transpileWorkflowScript,
 } from "../server/engine/runner.ts";
+import { withDefaultSubagentModel } from "./helpers/default-model.ts";
 import {
   WORKFLOW_CONSTRAINT_MARKER,
   WORKFLOW_ENABLED_LABEL,
@@ -67,7 +68,7 @@ function createRunnerFixture(t: TestContext) {
     }
   });
 
-  const runner = new WorkflowRunner(cache);
+  const runner = withDefaultSubagentModel(new WorkflowRunner(cache));
   return { workDir, cache, runner };
 }
 
@@ -118,7 +119,7 @@ it("recovers persisted work owned by an exited process while preserving live and
   }
   const restartedCache = new WorkflowCache(dbPath);
   t.after(() => restartedCache.close());
-  const restartedRunner = new WorkflowRunner(restartedCache);
+  const restartedRunner = withDefaultSubagentModel(new WorkflowRunner(restartedCache));
 
   const recovered = restartedCache.getRun(run.runId);
   assert.equal(restartedRunner.isRunning(run.runId), false);
@@ -448,6 +449,50 @@ describe("WorkflowRunner TypeScript execution, telemetry, caching, and concurren
       second.phases[0].workers?.map((w) => w.status),
       ["cached", "cached"]
     );
+  });
+
+  it("gives every ask() of a reused agent its own worker row", async (t) => {
+    const { workDir, runner } = createRunnerFixture(t);
+    const { paseo } = createMockPaseo();
+    const run = await runner.run(
+      {
+        script: `
+          phase("Loop");
+          const judge = agent("judge");
+          const rounds = [];
+          for (let i = 1; i <= 3; i++) {
+            rounds.push(await judge.ask("round " + i));
+          }
+          return rounds.length;
+        `,
+        cwd: workDir,
+      },
+      paseo
+    );
+
+    assert.equal(run.status, "completed");
+    const workers = run.phases[0].workers ?? [];
+    assert.deepEqual(
+      workers.map((w) => w.id),
+      ["judge", "judge#2", "judge#3"]
+    );
+    assert.ok(workers.every((w) => w.name === "judge"));
+    assert.ok(workers.every((w) => w.status === "completed"));
+  });
+
+  it("fails with a clear error instead of guessing a provider when no default model is known", async (t) => {
+    const { workDir, cache } = createRunnerFixture(t);
+    const { paseo, createdAgents } = createMockPaseo();
+    const bareRunner = new WorkflowRunner(cache);
+
+    const run = await bareRunner.run(
+      { script: `return await agent("solo").ask("hi");`, cwd: workDir },
+      paseo
+    );
+
+    assert.equal(run.status, "failed");
+    assert.match(run.error ?? "", /No default subagent model could be determined/);
+    assert.equal(createdAgents.length, 0);
   });
 
   it("retryAgent invalidates only the target agent and preserves cached siblings", async (t) => {

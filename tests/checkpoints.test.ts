@@ -16,6 +16,7 @@ import {
   type WorkflowCheckpointEvent,
   type WorkflowStartHandle,
 } from "../server/engine/runner.ts";
+import { withDefaultSubagentModel } from "./helpers/default-model.ts";
 import { buildWorkflowSystemPrompt } from "../server/prompt.ts";
 import { readWorkflowSource } from "../server/source.ts";
 import {
@@ -96,7 +97,7 @@ function createFixture(t: TestContext) {
   const workDir = mkdtempSync(join(tmpdir(), "paseo-wf-cp-test-"));
   const dbPath = join(workDir, "cache.sqlite");
   const cache = new WorkflowCache(dbPath);
-  const runner = new WorkflowRunner(cache);
+  const runner = withDefaultSubagentModel(new WorkflowRunner(cache));
   const activeHandles = new Map<string, WorkflowStartHandle>();
 
   const origStart = runner.start.bind(runner);

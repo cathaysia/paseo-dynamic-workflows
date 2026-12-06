@@ -6,6 +6,7 @@ import { describe, it } from "node:test";
 import { WorkflowCache } from "../server/engine/cache.ts";
 import { createWorkflowCardSubscriptionHandler } from "../server/watchers.ts";
 import { WorkflowRunner } from "../server/engine/runner.ts";
+import { withDefaultSubagentModel } from "./helpers/default-model.ts";
 import {
   WORKFLOW_TIMELINE_KIND,
   WorkflowTimelineSync,
@@ -393,7 +394,7 @@ describe("WorkflowRunner & WorkflowTimelineSync post-turn promotion", () => {
     const workDir = mkdtempSync(join(tmpdir(), "dwf-timeline-closed-"));
     const dbPath = join(workDir, "cache.sqlite");
     const cache = new WorkflowCache(dbPath);
-    const runner = new WorkflowRunner(cache);
+    const runner = withDefaultSubagentModel(new WorkflowRunner(cache));
     const timeline = new SimulatedPaseoTimeline();
     const workerStarted = createDeferred<void>();
     const workerFinished = createDeferred<void>();
@@ -532,7 +533,7 @@ describe("WorkflowRunner & WorkflowTimelineSync post-turn promotion", () => {
   it("promotes a synchronously completed workflow card past the assistant reply and keeps subsequent turns idempotent", async (t) => {
     const workDir = mkdtempSync(join(tmpdir(), "dwf-collapse-sync-"));
     const cache = new WorkflowCache(join(workDir, "cache.sqlite"));
-    const runner = new WorkflowRunner(cache);
+    const runner = withDefaultSubagentModel(new WorkflowRunner(cache));
     const timeline = new SimulatedPaseoTimeline();
     t.after(() => {
       cache.close();
@@ -617,7 +618,7 @@ describe("WorkflowRunner & WorkflowTimelineSync post-turn promotion", () => {
   it("routes live updates of a detached background workflow and post-restart retries to the promoted card", async (t) => {
     const workDir = mkdtempSync(join(tmpdir(), "dwf-collapse-detached-"));
     const cache = new WorkflowCache(join(workDir, "cache.sqlite"));
-    const runner = new WorkflowRunner(cache);
+    const runner = withDefaultSubagentModel(new WorkflowRunner(cache));
     const timeline = new SimulatedPaseoTimeline();
     const workerGate = createDeferred<string>();
     const workerStarted = createDeferred<void>();
@@ -711,7 +712,7 @@ describe("WorkflowRunner & WorkflowTimelineSync post-turn promotion", () => {
     );
 
     // Simulate a fresh WorkflowRunner after plugin reload / daemon restart and retry in place.
-    const reloadedRunner = new WorkflowRunner(cache);
+    const reloadedRunner = withDefaultSubagentModel(new WorkflowRunner(cache));
     const retryCountBefore = timeline.appendCalls.length;
     const retried = await reloadedRunner.retryAgent(started.runId, "", paseo);
     assert.equal(retried.status, "completed");
@@ -729,7 +730,7 @@ describe("WorkflowRunner & WorkflowTimelineSync post-turn promotion", () => {
   it("preserves original card on -p1 append failure, recovers on a later turn, strips tombstone bloat, and skips unrelated agents", async (t) => {
     const workDir = mkdtempSync(join(tmpdir(), "dwf-collapse-safe-"));
     const cache = new WorkflowCache(join(workDir, "cache.sqlite"));
-    const runner = new WorkflowRunner(cache);
+    const runner = withDefaultSubagentModel(new WorkflowRunner(cache));
     const timeline = new SimulatedPaseoTimeline();
     t.after(() => {
       cache.close();

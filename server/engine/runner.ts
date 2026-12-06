@@ -565,6 +565,9 @@ export class WorkflowRunner {
     const limiter = new ConcurrencyLimiter(input.maxConcurrency || 4);
     const agentHandles = new Map<string, PaseoAgentHandle>();
     const agentLocks = new Map<string, Promise<void>>();
+    // Per-agent ask counter so every ask() gets its own worker row instead of
+    // overwriting earlier calls made by the same (reused) agent.
+    const askSeqByAgent = new Map<string, number>();
     const resolvedModelByAgent = new Map<string, string>();
     // Defer overwriting persisted input_json and invalidating cached steps until
     // pre-flight model validation succeeds, so a typo on retry never corrupts state.
@@ -838,7 +841,7 @@ export class WorkflowRunner {
     let resolvedDefaultProvider =
       input.subagentModel?.trim() ||
       input.defaultProvider?.trim() ||
-      "codex/gpt-5.4";
+      "";
     let resolvedAgentModels: Record<string, string> = {
       ...(input.agentModels ?? {}),
     };
@@ -890,7 +893,11 @@ export class WorkflowRunner {
 
           const currentPhase = boundPhase ?? ensureActivePhase();
           const dependsOn = mergeDependsOn(config.dependsOn, options?.dependsOn);
-          const workerId = agentName;
+          const askSeq = (askSeqByAgent.get(agentName) ?? 0) + 1;
+          askSeqByAgent.set(agentName, askSeq);
+          // First ask keeps the bare agent name (stable for dependsOn and
+          // retry); later asks are suffixed so loop iterations stay visible.
+          const workerId = askSeq === 1 ? agentName : `${agentName}#${askSeq}`;
           const useCache = (options?.cache ?? config.cache) !== false;
 
           const overrideFromRetry = resolvedAgentModels[agentName];

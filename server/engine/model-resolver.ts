@@ -373,7 +373,13 @@ export class WorkflowModelResolver {
           { requestedModel: "", agentName: options.agentName }
         );
       }
-      return options.fallbackProvider || "codex/gpt-5.4";
+      if (options.fallbackProvider) return options.fallbackProvider;
+      // Never guess a provider the user may not have installed; fail with a
+      // clear instruction instead of a late, confusing "unknown provider".
+      throw await this.formatModelErrorWithSuggestions(
+        `No default subagent model could be determined${options.agentName ? ` for agent '${options.agentName}'` : ""}: the parent agent's model is unknown and the Paseo model catalog is unavailable. Pass an explicit subagentModel or per-agent provider/model.`,
+        { requestedModel: "", agentName: options.agentName }
+      );
     }
 
     if (!catalog) {
@@ -523,7 +529,6 @@ export class WorkflowModelResolver {
     try {
       const defaultModel = await this.resolveModelSpec(inheritedDefault, {
         parentAgentId: input.parentAgentId,
-        fallbackProvider: "codex/gpt-5.4",
         strict: false,
       });
       return {
@@ -534,7 +539,7 @@ export class WorkflowModelResolver {
     } catch (err: unknown) {
       if (err instanceof ModelValidationError) {
         return {
-          defaultModel: inheritedDefault || "codex/gpt-5.4",
+          defaultModel: inheritedDefault || "",
           agentModels: resolvedAgentModels,
           inheritedDefaultError: err,
         };
